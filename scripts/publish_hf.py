@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish a verified `.lex4` model directory to Hugging Face (`lex4-dev/GLM-5.3-Flash-LEX4-3.5bpw`).
+"""Publish a verified `.lex4` model directory to Hugging Face (`Lex4-dev/GLM-5.3-Flash-LEX4-3.5bpw`).
 
 Designed to run directly on the DGX Spark hosting the 134 GB `.lex4` checkpoint (or inside
 the Lex4 container) using `huggingface_hub.HfApi.upload_large_folder` for resilient,
@@ -23,7 +23,7 @@ import tempfile
 def main() -> int:
     ap = argparse.ArgumentParser(description="Upload verified .lex4 checkpoint to Hugging Face.")
     ap.add_argument("--model-dir", required=True, help="Local directory containing lex4-manifest.json and .lex4 layers")
-    ap.add_argument("--repo-id", default="lex4-dev/GLM-5.3-Flash-LEX4-3.5bpw", help="Target HF repo ID")
+    ap.add_argument("--repo-id", default="Lex4-dev/GLM-5.3-Flash-LEX4-3.5bpw", help="Target HF repo ID")
     ap.add_argument(
         "--model-card",
         default=str(Path(__file__).resolve().parents[1] / "model_card" / "GLM-5.3-Flash-LEX4-3.5bpw.README.md"),

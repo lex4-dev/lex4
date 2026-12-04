@@ -9,7 +9,7 @@ Lex4 is an inference engine, binary format (.lex4), and quantization toolkit.
 Model weights and optional speculative drafters are downloaded separately from
 Hugging Face and remain subject to their respective upstream licenses:
 
-1. GLM-5.3-Flash-LEX4-3.5bpw (lex4-dev/GLM-5.3-Flash-LEX4-3.5bpw)
+1. GLM-5.3-Flash-LEX4-3.5bpw (Lex4-dev/GLM-5.3-Flash-LEX4-3.5bpw)
    - Quantized derivative of NVIDIA GLM-5.3-Flash-FP4-Local
      (based on zai-org/GLM-5.3-Flash, MIT License).
    - Governed by the NVIDIA Open Model Agreement

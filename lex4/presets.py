@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-DEFAULT_MODEL_REPO = "lex4-dev/GLM-5.3-Flash-LEX4-3.5bpw"
+DEFAULT_MODEL_REPO = "Lex4-dev/GLM-5.3-Flash-LEX4-3.5bpw"
 DEFAULT_DRAFTER_REPO = "incoai/GLM-5.3-Flash-DFlash2"
 DEFAULT_DOCKER_IMAGE = "ghcr.io/lex4-dev/lex4:spark"
 DEFAULT_SERVED_NAME = "GLM-5.3-Flash"

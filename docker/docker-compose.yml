@@ -29,7 +29,7 @@ services:
       - LEX4_AUTO_MODE=${LEX4_AUTO_MODE:-true}
       - HF_TOKEN=${HF_TOKEN:-}
     volumes:
-      - ${LEX4_MODEL_DIR:-~/.cache/lex4/models/lex4-dev--GLM-5.3-Flash-LEX4-3.5bpw}:/models/model:ro
+      - ${LEX4_MODEL_DIR:-~/.cache/lex4/models/Lex4-dev--GLM-5.3-Flash-LEX4-3.5bpw}:/models/model:ro
       - ${HOME}/.cache/huggingface:/root/.cache/huggingface
       - ${HOME}/.cache/lex4/vllm:/root/.cache/vllm
       - ${HOME}/.cache/lex4/flashinfer:/root/.cache/flashinfer

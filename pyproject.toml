@@ -46,7 +46,7 @@ dev = ["pytest>=8.0.0"]
 Homepage = "https://lex4.dev"
 Repository = "https://github.com/lex4-dev/lex4"
 Issues = "https://github.com/lex4-dev/lex4/issues"
-Models = "https://huggingface.co/lex4-dev"
+Models = "https://huggingface.co/Lex4-dev"
 
 [project.scripts]
 lex4 = "lex4.cli:main"
