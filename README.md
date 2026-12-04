@@ -218,3 +218,23 @@ See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full details.
 - [ ] **Commercial-Clean Speculative Decoding** — native MTP / Apache-2.0 drafter support
 - [ ] **Apple Silicon (Metal / MLX) Backend** — bringing `.lex4` sub-4-bit MoE + NVMe paging to unified-memory Mac Studio / MacBook Pro
 - [ ] **Multi-Spark Tensor & Pipeline Scaling** — 600B–1T+ models across 2–4 Sparks
+
+---
+
+## Acknowledgments
+
+Lex4 builds on the work of an extraordinary open-source and research community:
+
+- **[vLLM](https://github.com/vllm-project/vllm)** *(Apache-2.0)* — Host serving engine, V1 `GPUModelRunner`, modular `FusedMoE` interface, and `vllm.general_plugins` extension system.
+- **[eugr (`spark-vllm-b12x`)](https://hub.docker.com/r/eugr/spark-vllm-b12x)** — Community DGX Spark Blackwell container stack and `b12x` SM121a non-MoE kernels powering our Docker base image.
+- **[Z.ai / Zhipu AI (`GLM-5.3-Flash`)](https://huggingface.co/zai-org/GLM-5.3-Flash)** *(MIT License)* — Original 320B MoE base model, tokenizer, and chat template.
+- **[NVIDIA (`GLM-5.3-Flash-FP4-Local` & Model Optimizer)](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local)** *([NVIDIA Open Model Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-agreement/))* — Quantization-aware distilled checkpoint and non-MoE FP4 weights.
+- **[Inco AI & Z-Lab (`GLM-5.3-Flash-DFlash2`)](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2)** *([GitHub](https://github.com/z-lab/dflash), `CC-BY-NC-ND-4.0`)* — Block-diffusion speculative drafter optionally pulled directly from Hugging Face for personal/research acceleration.
+- **[Open WebUI](https://github.com/open-webui/open-webui)** — Optional browser chat interface wired via `--with-webui`.
+- **Quantization & Systems Research:**
+  - **QuIP# & QTIP** *(Tseng et al., Cornell RelaxML)* — Foundational Randomized Hadamard Transform (RHT), LDLQ, E8 lattice, and Trellis-Coded Quantization theory.
+  - **[ExLlamaV3](https://github.com/turboderp-org/exllamav3)** — Pioneered practical GPU trellis quantization (EXL3) for local LLMs.
+  - **RTAQ** *(`arXiv:2611.37751`)* — Reasoning-Termination-Aware Quantization, inspiring our 246-expert termination pinning (`rtaq_pin_experts.json`).
+  - **Routes of Reasoning** *(`arXiv:2611.05919`)* — Inspiring our opt-in router steering hooks (`lex4/engine/think_ctrl.py`).
+- **PyTorch, `safetensors`, and Hugging Face** — Core runtime, serialization, and model distribution ecosystem.
+

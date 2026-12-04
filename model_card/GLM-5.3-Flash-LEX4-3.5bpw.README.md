@@ -1,7 +1,7 @@
 ---
 license: other
 license_name: nvidia-open-model-agreement
-license_link: https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/
+license_link: https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-agreement/
 pipeline_tag: image-text-to-text
 base_model:
   - zai-org/GLM-5.3-Flash
@@ -115,6 +115,8 @@ Switch quality vs. speed on any single prompt with zero restarts:
 
 ## License & Attribution
 
-- **Model Weights:** This checkpoint is a `.lex4`-quantized derivative of [`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), which is derived from [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash). It is governed by the [**NVIDIA Open Model License Agreement**](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/), which permits both **commercial and non-commercial use**.
+- **Model Weights:** This checkpoint is a `.lex4`-quantized derivative of [`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), which is derived from [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) *(MIT License)*. Use of these weights is governed by the [**NVIDIA Open Model Agreement**](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-agreement/), which permits both **commercial and non-commercial use**.
 - **Inference Engine & Format:** [`lex4-dev/lex4`](https://github.com/lex4-dev/lex4) is open-sourced under **Apache-2.0**.
-- **Optional Speculative Drafter (Not Included Here):** For personal and research use, `lex4 up` defaults to pulling [`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) directly from Hugging Face. That draft model is published by Inco AI under **`CC-BY-NC-ND-4.0`** (Non-Commercial, No-Derivatives) and is **not redistributed in this repository**. For commercial deployments, run `lex4 up --no-drafter` for a 100% commercial-clean stack.
+- **Runtime Ecosystem:** Runs on [vLLM](https://github.com/vllm-project/vllm) and the community [`eugr/spark-vllm-b12x`](https://hub.docker.com/r/eugr/spark-vllm-b12x) DGX Spark container stack.
+- **Optional Speculative Drafter (Not Included Here):** For personal and research use, `lex4 up` defaults to pulling [`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) ([`z-lab/dflash`](https://github.com/z-lab/dflash)) directly from Hugging Face. That draft model is published by Inco AI under **`CC-BY-NC-ND-4.0`** (Non-Commercial, No-Derivatives) and is **not redistributed in this repository**. For commercial deployments, run `lex4 up --no-drafter` for a 100% commercial-clean stack.
+- **Research Credits:** Inspired by QuIP# / QTIP (Tseng et al.), ExLlamaV3, and RTAQ (`arXiv:2611.37751`).
