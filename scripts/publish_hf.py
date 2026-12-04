@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
 """Publish a verified `.lex4` model directory to Hugging Face (`Lex4-dev/GLM-5.3-Flash-LEX4-3.5bpw`).
 
-Designed to run directly on the DGX Spark hosting the 134 GB `.lex4` checkpoint (or inside
-the Lex4 container) using `huggingface_hub.HfApi.upload_large_folder` for resilient,
-resumable multi-worker uploads.
+Designed to run directly on the DGX Spark hosting the ~144 GB `.lex4` checkpoint (or inside
+the Lex4 container) using `huggingface_hub` (`hf_xet` chunked uploads) in resumable batches.
 
 Safety checks enforced before any upload starts:
   1. Verifies `lex4-manifest.json`, `expert_priority.json`, `rtaq_pin_experts.json`, and `.lex4` layers exist.
   2. Refuses if any `dflash` files are inside the model folder (respects CC-BY-NC-ND-4.0).
-  3. Replaces the upstream README with our verified `model_card/GLM-5.3-Flash-LEX4-3.5bpw.README.md`.
+  3. Uploads our verified `model_card/GLM-5.3-Flash-LEX4-3.5bpw.README.md` as `README.md` without modifying `model_dir`.
+  4. Skips files already present in the remote repo for 100% resumability.
 """
 from __future__ import annotations
 
 import argparse
 import os
 from pathlib import Path
-import shutil
 import sys
-import tempfile
+import time
 
 
 def main() -> int:
@@ -29,6 +28,7 @@ def main() -> int:
         default=str(Path(__file__).resolve().parents[1] / "model_card" / "GLM-5.3-Flash-LEX4-3.5bpw.README.md"),
         help="Path to verified Hugging Face Model Card README.md",
     )
+    ap.add_argument("--batch-size", type=int, default=6, help="Number of .lex4 layer files per resumable commit (default 6)")
     ap.add_argument("--private", action="store_true", help="Create repo as private (default: public / soft-launch)")
     ap.add_argument("--dry-run", action="store_true", help="Validate files only without uploading")
     args = ap.parse_args()
@@ -53,8 +53,8 @@ def main() -> int:
         print(f"ERROR: Missing required files in {model_dir}: {missing}", file=sys.stderr)
         return 1
 
-    lex4_files = sorted(model_dir.glob("lex4-layer-*.lex4"))
-    if len(lex4_files) < 1:
+    lex4_files = sorted(p.name for p in model_dir.glob("lex4-layer-*.lex4"))
+    if not lex4_files:
         print(f"ERROR: No lex4-layer-*.lex4 files found in {model_dir}", file=sys.stderr)
         return 1
 
@@ -64,8 +64,16 @@ def main() -> int:
         print(f"ERROR: Found forbidden drafter files in model dir (CC-BY-NC-ND-4.0): {bad}", file=sys.stderr)
         return 1
 
-    total_gb = sum(p.stat().st_size for p in model_dir.iterdir() if p.is_file()) / 1e9
-    print(f"[lex4-publish] Verified {model_dir}: {len(lex4_files)} .lex4 layers, {total_gb:.2f} GB total")
+    all_files = sorted(
+        p.name
+        for p in model_dir.iterdir()
+        if p.is_file() and p.name not in ("README.md", ".gitattributes") and not p.name.startswith("._")
+    )
+    meta_files = [f for f in all_files if not f.startswith("lex4-layer-") and not f.endswith(".safetensors")]
+    safe_files = [f for f in all_files if f.endswith(".safetensors")]
+
+    total_gb = sum((model_dir / f).stat().st_size for f in all_files) / 1e9
+    print(f"[lex4-publish] Verified {model_dir}: {len(lex4_files)} .lex4 layers + {len(safe_files)} safetensors + {len(meta_files)} configs = {total_gb:.2f} GB")
     print(f"[lex4-publish] Target HF repo: {args.repo_id} (private={args.private})")
     print(f"[lex4-publish] Model Card    : {card_path}")
 
@@ -79,22 +87,50 @@ def main() -> int:
     api = HfApi(token=token)
     api.create_repo(repo_id=args.repo_id, repo_type="model", private=args.private, exist_ok=True)
 
-    # Stage a symlink view so we never overwrite the upstream README.md on disk
-    with tempfile.TemporaryDirectory(prefix="lex4_hf_stage_") as tmp:
-        stage = Path(tmp)
-        for item in sorted(model_dir.iterdir()):
-            if not item.is_file() or item.name in ("README.md", ".gitattributes") or item.name.startswith("._"):
-                continue
-            os.symlink(item, stage / item.name)
-        shutil.copy2(card_path, stage / "README.md")
+    existing = set(api.list_repo_files(repo_id=args.repo_id, repo_type="model"))
+    print(f"[lex4-publish] Remote repo currently has {len(existing)} files.", flush=True)
 
-        print(f"[lex4-publish] Starting resilient upload_large_folder to {args.repo_id} ...", flush=True)
-        api.upload_large_folder(
+    # Always upload/refresh our verified Model Card first
+    print("[lex4-publish] Uploading verified Model Card (README.md)...", flush=True)
+    api.upload_file(
+        path_or_fileobj=str(card_path),
+        path_in_repo="README.md",
+        repo_id=args.repo_id,
+        repo_type="model",
+        commit_message="Update Lex4 Model Card",
+    )
+
+    batches: list[tuple[str, list[str]]] = []
+    if meta_files:
+        batches.append(("configs & manifests", meta_files))
+    if safe_files:
+        batches.append(("non-MoE safetensors", safe_files))
+    bsz = max(1, int(args.batch_size))
+    for i in range(0, len(lex4_files), bsz):
+        chunk = lex4_files[i : i + bsz]
+        batches.append((f".lex4 layers {chunk[0]}..{chunk[-1]}", chunk))
+
+    t0 = time.monotonic()
+    for idx, (label, files) in enumerate(batches, 1):
+        pending = [f for f in files if f not in existing]
+        if not pending:
+            print(f"[lex4-publish] [{idx}/{len(batches)}] {label}: already uploaded, skipping.", flush=True)
+            continue
+        batch_gb = sum((model_dir / f).stat().st_size for f in pending) / 1e9
+        tb = time.monotonic()
+        print(f"[lex4-publish] [{idx}/{len(batches)}] Uploading {label} ({len(pending)} files, {batch_gb:.2f} GB)...", flush=True)
+        api.upload_folder(
             repo_id=args.repo_id,
             repo_type="model",
-            folder_path=str(stage),
+            folder_path=str(model_dir),
+            allow_patterns=pending,
+            commit_message=f"Upload {label}",
         )
-    print(f"[lex4-publish] Published! https://huggingface.co/{args.repo_id}")
+        dt = max(time.monotonic() - tb, 1e-3)
+        print(f"[lex4-publish] [{idx}/{len(batches)}] Done in {dt:.1f}s ({batch_gb * 1000 / dt:.1f} MB/s)", flush=True)
+
+    tot_min = (time.monotonic() - t0) / 60.0
+    print(f"[lex4-publish] ALL DONE in {tot_min:.1f} min! https://huggingface.co/{args.repo_id}", flush=True)
     return 0
 
 
