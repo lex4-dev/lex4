@@ -1,0 +1,54 @@
+# Optional Docker Compose stack for Lex4 on NVIDIA DGX Spark (Blackwell SM121a).
+#
+# Quick start:
+#   docker compose -f docker/docker-compose.yml up -d
+# With browser chat UI (Open WebUI on http://localhost:3000):
+#   docker compose -f docker/docker-compose.yml --profile webui up -d
+
+services:
+  lex4:
+    image: ${LEX4_IMAGE:-ghcr.io/lex4-dev/lex4:spark}
+    container_name: lex4-server
+    restart: unless-stopped
+    network_mode: host
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - LEX4_CACHE_BUDGET_GB=${LEX4_CACHE_BUDGET_GB:-83}
+      - LEX4_KV_BYTES=${LEX4_KV_BYTES:-8589934592}
+      - LEX4_MAX_MODEL_LEN=${LEX4_MAX_MODEL_LEN:-262144}
+      - LEX4_DEFAULT_MODE=${LEX4_DEFAULT_MODE:-balanced}
+      - LEX4_DRAFTER=${LEX4_DRAFTER:-incoai/GLM-5.3-Flash-DFlash2}
+      - LEX4_PROXY_PORT=${LEX4_PROXY_PORT:-8888}
+      - LEX4_AUTO_MODE=${LEX4_AUTO_MODE:-true}
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - ${LEX4_MODEL_DIR:-~/.cache/lex4/models/lex4-dev--GLM-5.3-Flash-LEX4-3.5bpw}:/models/model:ro
+      - ${HOME}/.cache/huggingface:/root/.cache/huggingface
+      - ${HOME}/.cache/lex4/vllm:/root/.cache/vllm
+      - ${HOME}/.cache/lex4/flashinfer:/root/.cache/flashinfer
+      - ${HOME}/.cache/lex4/triton:/root/.triton
+      - ${HOME}/.cache/lex4/b12x:/root/.cache/b12x
+
+  webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: lex4-webui
+    profiles: ["webui"]
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - PORT=3000
+      - OPENAI_API_BASE_URL=http://127.0.0.1:${LEX4_PROXY_PORT:-8888}/v1
+      - OPENAI_API_KEY=lex4-local
+      - WEBUI_AUTH=false
+      - ENABLE_OLLAMA_API=false
+    volumes:
+      - ${HOME}/.cache/lex4/open-webui:/app/backend/data
+    depends_on:
+      - lex4

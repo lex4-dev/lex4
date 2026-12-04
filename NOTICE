@@ -1,0 +1,28 @@
+Lex4
+Copyright 2026 Lex4 Contributors (https://lex4.dev)
+
+This product includes software licensed under the Apache License, Version 2.0.
+
+Third-Party Models & Optional Components (Not Bundled in This Repository)
+-------------------------------------------------------------------------
+Lex4 is an inference engine, binary format (.lex4), and quantization toolkit.
+Model weights and optional speculative drafters are downloaded separately from
+Hugging Face and remain subject to their respective upstream licenses:
+
+1. GLM-5.3-Flash-LEX4-3.5bpw (lex4-dev/GLM-5.3-Flash-LEX4-3.5bpw)
+   - Quantized derivative of NVIDIA GLM-5.3-Flash-FP4-Local
+     (based on zai-org/GLM-5.3-Flash).
+   - Subject to the NVIDIA Open Model License Agreement (commercial and
+     non-commercial use permitted).
+
+2. Optional DFlash2 Speculative Drafter (incoai/GLM-5.3-Flash-DFlash2)
+   - Published by Inco AI under CC-BY-NC-ND-4.0 (Non-Commercial, No-Derivatives).
+   - Lex4 does NOT redistribute or modify DFlash2 weights; `lex4 pull` / `lex4 up`
+     fetches them directly from Hugging Face only when enabled for personal /
+     research use.
+   - For commercial deployments, pass `--no-drafter` to run a 100%
+     commercial-clean stack (Apache-2.0 engine + NVIDIA Open Model weights).
+
+3. Container Runtime Base
+   - The DGX Spark Docker image builds on vLLM and the community
+     `eugr/spark-vllm-b12x` container stack (Apache-2.0 / upstream licenses).

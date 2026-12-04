@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lex4"
+version = "0.4.4"
+description = "The sub-4-bit inference engine & .lex4 format for desktop frontier AI (Blackwell SM121a + NVMe O_DIRECT paging)."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Lex4 Contributors"},
+]
+keywords = [
+    "llm",
+    "moe",
+    "quantization",
+    "blackwell",
+    "dgx-spark",
+    "vllm",
+    "trellis",
+    "nvme",
+    "inference",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# Host CLI is 100% stdlib-only so `lex4` installs cleanly in <1s without torch/CUDA on the host!
+dependencies = []
+
+[project.optional-dependencies]
+hf = ["huggingface_hub>=0.25.0"]
+engine = ["torch>=2.5.0", "numpy>=1.26.0", "safetensors>=0.4.5"]
+dev = ["pytest>=8.0.0"]
+
+[project.urls]
+Homepage = "https://lex4.dev"
+Repository = "https://github.com/lex4-dev/lex4"
+Issues = "https://github.com/lex4-dev/lex4/issues"
+Models = "https://huggingface.co/lex4-dev"
+
+[project.scripts]
+lex4 = "lex4.cli:main"
+lex4-proxy = "lex4.proxy:main"
+
+[project.entry-points."vllm.general_plugins"]
+lex4 = "lex4.engine.vllm_plugin:register"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["lex4*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

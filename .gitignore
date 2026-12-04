@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ext_cache*/
+.DS_Store
+._*
+.venv/
+venv/
+*.partial.jsonl
+*.log
+docker/seed_b12x/*
+!docker/seed_b12x/.gitkeep
