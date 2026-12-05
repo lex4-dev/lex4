@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/lex4-banner.jpg" alt="Lex4 — The Sub-4-Bit Engine & .lex4 Format for Desktop Frontier AI" width="100%" />
+  <img src="https://raw.githubusercontent.com/lex4-dev/lex4/main/assets/lex4-banner.jpg" alt="Lex4 — The Sub-4-Bit Engine & .lex4 Format for Desktop Frontier AI" width="100%" />
 </p>
 
 <h1 align="center">Lex4</h1>
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-76B900.svg" alt="Apache-2.0 License" /></a>
+  <a href="https://github.com/lex4-dev/lex4/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-76B900.svg" alt="Apache-2.0 License" /></a>
   <img src="https://img.shields.io/badge/Hardware-NVIDIA%20Blackwell%20SM121a-76B900.svg" alt="Blackwell SM121a" />
   <img src="https://img.shields.io/badge/Format-.lex4%20(3.50%20bpw%20Trellis--L14)-0071E3.svg" alt=".lex4 Format" />
   <a href="https://huggingface.co/Lex4-dev/GLM-5.3-Flash-LEX4-3.5bpw"><img src="https://img.shields.io/badge/HuggingFace-Lex4--dev-FFD21E.svg" alt="Hugging Face" /></a>
@@ -44,7 +44,7 @@ Requires an **NVIDIA DGX Spark (128 GB, Blackwell GB10 / SM121a)** with Docker +
 curl -fsSL https://raw.githubusercontent.com/lex4-dev/lex4/main/install.sh | bash
 ```
 
-*(Or from a cloned repo: `git clone https://github.com/lex4-dev/lex4.git && cd lex4 && ./install.sh`. The host CLI uses Python stdlib only — zero host PyTorch/CUDA packages needed.)*
+*(Or via PyPI: `pipx install lex4` / `pip install lex4`. The host CLI uses Python stdlib only — zero host PyTorch/CUDA packages needed.)*
 
 ### 2. Verify your Spark and launch
 
@@ -136,7 +136,7 @@ Every response includes `X-Lex4-Mode` and `X-Lex4-Mode-Source` headers, and live
 
 ## Verified Benchmarks (1× NVIDIA DGX Spark, 128 GB)
 
-All numbers below are direct measured runs on a single 128 GB DGX Spark (`GLM-5.3-Flash-LEX4-3.5bpw`, `133.2 GB` MoE on disk, 40-task cold held-out suite across `chat`, `tools`, `coding`, and `hard_math` with zero prefix cache reuse between modes). Raw JSON artifacts live in [`benchmarks/results/`](benchmarks/results/).
+All numbers below are direct measured runs on a single 128 GB DGX Spark (`GLM-5.3-Flash-LEX4-3.5bpw`, `133.2 GB` MoE on disk, 40-task cold held-out suite across `chat`, `tools`, `coding`, and `hard_math` with zero prefix cache reuse between modes). Raw JSON artifacts live in [`benchmarks/results/`](https://github.com/lex4-dev/lex4/tree/main/benchmarks/results).
 
 <!-- BENCH_TABLE_START -->
 | Preset (Resident RAM / Context) | Mode (Effort) | Chat | Tools | Coding | Cold Hard Math | Overall | Decode Speed | Avg TTFT | NVMe Read | Free RAM |
@@ -207,7 +207,7 @@ Lex4 is designed to be crystal-clear for both **individual builders / researcher
 | **`Lex4-dev/GLM-5.3-Flash-LEX4-3.5bpw`** (derivative of NVIDIA `GLM-5.3-Flash-FP4-Local` / `zai-org/GLM-5.3-Flash`) | **NVIDIA Open Model Agreement** | Yes |
 | **Optional `incoai/GLM-5.3-Flash-DFlash2` drafter** *(not redistributed by Lex4; fetched directly from HF)* | **CC-BY-NC-ND-4.0** | **No** (personal / research only — pass `--no-drafter` for commercial deployments) |
 
-See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full details.
+See [LICENSE](https://github.com/lex4-dev/lex4/blob/main/LICENSE) and [NOTICE](https://github.com/lex4-dev/lex4/blob/main/NOTICE) for full details.
 
 ---
 
