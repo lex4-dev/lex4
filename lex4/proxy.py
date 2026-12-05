@@ -637,6 +637,11 @@ class LexiconProxyHandler(BaseHTTPRequestHandler):
             resp1 = conn1.getresponse()
             if resp1.status != 200:
                 err_body = resp1.read()
+                print(
+                    f"[lex4-proxy] upstream {resp1.status} on {self.command} {self.path}: "
+                    f"{err_body.decode('utf-8', 'replace')[:400]}",
+                    flush=True,
+                )
                 self.send_response(resp1.status, resp1.reason)
                 for k, v in resp1.getheaders():
                     kl = k.lower()
@@ -986,6 +991,26 @@ class LexiconProxyHandler(BaseHTTPRequestHandler):
                 if kl == "content-length":
                     has_content_length = True
                 resp_headers.append((k, v))
+
+            if resp.status >= 400:
+                err_body = resp.read()
+                print(
+                    f"[lex4-proxy] upstream {resp.status} on {self.command} {self.path}: "
+                    f"{err_body.decode('utf-8', 'replace')[:400]}",
+                    flush=True,
+                )
+                self.send_response(resp.status, resp.reason)
+                for k, v in resp_headers:
+                    if k.lower() == "content-length":
+                        continue
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(err_body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(err_body)
+                self.wfile.flush()
+                self.close_connection = True
+                return
 
             # Stream chunked or unknown-length responses immediately via HTTP/1.1 chunked framing.
             use_chunked_out = is_chunked or (not has_content_length and resp.status not in (204, 304))

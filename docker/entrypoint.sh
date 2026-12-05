@@ -105,7 +105,7 @@ VLLM_ARGS=(
   --linear-backend b12x
   --no-enable-flashinfer-autotune
   --load-format fastsafetensors
-  --limit-mm-per-prompt '{"image":4,"video":0}'
+  --limit-mm-per-prompt '{"image":16,"video":0}'
   --kv-cache-memory-bytes "$KV_BYTES"
   --max-model-len "$MAX_MODEL_LEN"
   --max-num-seqs "$MAX_NUM_SEQS"
