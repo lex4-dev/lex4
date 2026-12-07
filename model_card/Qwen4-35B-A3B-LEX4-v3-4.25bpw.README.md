@@ -15,7 +15,7 @@ tags:
 
 # Qwen4-35B-A3B-LEX4-v3-4.25bpw
 
-**4.25 bpw convex rate-distortion Trellis-L14 `.lex4` v3 quantization of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)** — **100% RAM-resident** on a single 128 GB NVIDIA DGX Spark (Blackwell GB10 / SM121a), achieving **`26.93 mnat` multi-domain KL vs. BF16 gold** across all 248,320 vocabulary logits and **`92.8 / 100.0` (`#1 / 25`)** on the official 7-lane [SparkModelBench](https://enntity.github.io/sparkmodelbench/?model=Qwen4-35B-A3B) suite, powered by [**Lex4**](https://github.com/lex4-dev/lex4) ([lex4.dev](https://lex4.dev)).
+**4.25 bpw convex rate-distortion Trellis-L14 `.lex4` v3 quantization of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)** — **100% RAM-resident** on a single 128 GB NVIDIA DGX Spark (Blackwell GB10 / SM121a), achieving **`26.93 mnat` multi-domain KL vs. BF16 gold** across all 248,320 vocabulary logits and **`92.2 / 100.0` (`#1 vLLM · #1 Staggered C4 · #2 / 26 overall`)** on the official 7-lane [SparkModelBench](https://enntity.github.io/sparkmodelbench/?model=Qwen4-35B-A3B) suite, powered by [**Lex4**](https://github.com/lex4-dev/lex4) ([lex4.dev](https://lex4.dev)).
 
 | Spec | Value |
 |---|---|
@@ -48,11 +48,11 @@ Unedited 7-lane run (`decode prefill c4 quality needles fidelity concurrency`, z
 
 | Pillar | Score | Measured Result |
 |---|---:|---|
-| **SparkIndex Composite** | **`92.8 / 100.0`** | **`#1 / 25`** on `Qwen4-35B-A3B` |
+| **SparkIndex Composite** | **`92.2 / 100.0`** | **`#1 vLLM · #1 Staggered C4 · #2 / 26 overall`** on `Qwen4-35B-A3B` |
 | **RigMark Quality** | **`21.7 / 25.0`** | **`10/12` tasks passed** (`302.2 s`; both Go tasks incl. `gofmt`) + **`15/15` decode gates** |
 | **Distribution Fidelity & Needles** | **`20.0 / 20.0`** | **`24/24` 2-hop needles** (16K–128K) · **`1.32011` short / `0.61274` 32K NLL** (`0.92029` overall, `0` non-finite) |
 | **SparkGLM Staggered C4** | **`20.0 / 20.0`** | **`20.61 s` median wall** (`20.23 s` best) · **`1.43 s` max visible gap** · all streams complete |
-| **RigMark Prefill** | **`14.0 / 15.0`** | `5,722` (8K) / `5,928` (32K) / `5,893` (64K) / `5,776` (128K) / `5,447` (262K) tok/s cold · `0.09 s` warm replay |
+| **RigMark Prefill** | **`13.4 / 15.0`** | `5,722` (8K) / `5,928` (32K) / `5,893` (64K) / `5,776` (128K) / `5,447` (262K) tok/s cold · `0.09 s` warm replay |
 | **RigMark Decode** | **`10.1 / 12.0`** | `149.19` code / **`90.66` prose** / **`267.20` structured** tok/s · **`15/15` gates** |
 | **RigMark Concurrency** | **`7.0 / 8.0`** | `125.2` (C1) / `163.2` (C2) / `265.6` (C4) / `364.1` (C8, peak `412.0`) aggregate tok/s |
 
