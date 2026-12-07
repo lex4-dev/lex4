@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import inspect
 import os
 import re
 import time
@@ -24,6 +25,27 @@ from typing import Any
 import torch
 
 from ._env import env_get, env_opt
+
+
+def _extract_trunk_layer_index(prefix: str) -> int | None:
+    """Extract trunk decoder layer index from a vLLM module prefix, excluding MTP draft layers."""
+    if not prefix:
+        return None
+    if prefix.startswith("mtp.") or ".mtp." in prefix:
+        return None
+    m = re.search(r"(?:^|\.)layers\.(\d+)\.", prefix)
+    return int(m.group(1)) if m else None
+
+
+def _lex4_noop_weight_loader(*args, **kwargs):
+    """No-op weight loader for `.lex4` 0-byte placeholders (lets overlay BF16 dirs skip expert shards)."""
+    del args
+    if kwargs.get("return_success", False):
+        return True
+    return None
+
+
+_lex4_noop_weight_loader.supports_moe_loading = True  # type: ignore[attr-defined]
 
 
 def _trim_host_memory(empty_cuda: bool = False) -> None:
@@ -529,11 +551,16 @@ def _build_classes():
                 raise NotImplementedError("Lexicon v4 supports tensor parallelism without EP or DP")
             if moe.in_dtype != torch.bfloat16 or moe.has_bias:
                 raise ValueError("Lexicon v4 requires bias-free BF16 MoE activations")
+            if getattr(moe, "num_fused_shared_experts", 0):
+                raise NotImplementedError(
+                    "Lexicon v4 keeps shared experts separate in native BF16; disable fuse_shared_experts"
+                )
             self.layer_index: int = -1
             self.num_experts: int = 0
             self.hidden_size: int = 0
             self.local_intermediate_size: int = 0
             self.moe_kernel: mk.FusedMoEKernel | None = None
+            self._mk_accepts_workspace: bool = False
 
         def create_weights(
             self,
@@ -547,19 +574,25 @@ def _build_classes():
             del extra_weight_attrs
             if params_dtype != torch.bfloat16:
                 raise ValueError(f"Lexicon v4 requires BF16 activations, got {params_dtype}")
-            match = re.search(r"(?:^|\.)layers\.(\d+)\.", layer.layer_name)
-            if match is None:
-                raise ValueError(f"Lexicon v4 requires numbered layer name, got {layer.layer_name!r}")
-            self.layer_index = int(match.group(1))
+            idx = _extract_trunk_layer_index(layer.layer_name)
+            if idx is None:
+                raise ValueError(f"Lexicon v4 requires numbered trunk layer name, got {layer.layer_name!r}")
+            self.layer_index = idx
             self.num_experts = int(num_experts)
             self.hidden_size = int(hidden_size)
             self.local_intermediate_size = int(intermediate_size_per_partition)
-            # 0-byte 3D placeholders; real 5-tier GPU pools load in process_weights_after_loading
+            # 0-byte 3D placeholders with no-op weight_loader; real 5-tier GPU pools load in process_weights_after_loading
+            try:
+                from vllm.model_executor.utils import set_weight_attrs
+            except Exception:
+                set_weight_attrs = None
             for name in ("w13_weight", "w2_weight"):
-                layer.register_parameter(
-                    name,
-                    torch.nn.Parameter(torch.empty((0, 0, 0), dtype=torch.uint8), requires_grad=False),
-                )
+                p = torch.nn.Parameter(torch.empty((0, 0, 0), dtype=torch.uint8), requires_grad=False)
+                if set_weight_attrs is not None:
+                    set_weight_attrs(p, {"weight_loader": _lex4_noop_weight_loader})
+                else:
+                    p.weight_loader = _lex4_noop_weight_loader  # type: ignore[attr-defined]
+                layer.register_parameter(name, p)
 
         def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
             del layer
@@ -635,7 +668,8 @@ def _build_classes():
             ws_key = (str(device), rt_layer.H, rt_layer.I, rt_layer.E, rt_layer.top_k, rt_layer.gated)
             ws = _STATE["workspaces"].get(ws_key)
             if ws is None:
-                init_toks = int(os.environ.get("LEXICON_V4_INIT_TOKENS", "512"))
+                default_init = max(512, int(rt_layer.max_prefill_chunk or 512))
+                init_toks = int(os.environ.get("LEXICON_V4_INIT_TOKENS", str(default_init)))
                 ws = LexiconV4Workspace(
                     rt_layer.H, rt_layer.I, rt_layer.E, rt_layer.top_k, device,
                     gated=rt_layer.gated, init_max_tokens=init_toks,
@@ -645,6 +679,7 @@ def _build_classes():
             self.moe_quant_config = self.get_fused_moe_quant_config(layer)
             backend = LexiconV4Experts(self.moe, self.moe_quant_config, rt_layer, ws)
             self.moe_kernel = mk.FusedMoEKernel(MoEPrepareAndFinalizeNoDPEPModular(), backend)
+            self._mk_accepts_workspace = "workspace" in inspect.signature(self.moe_kernel.apply).parameters
 
             _STATE["loaded_layers"] += 1
             _STATE["total_bytes"] += int(l_entry.get("total_bytes", 0)) // tp
@@ -722,24 +757,211 @@ def _build_classes():
             shared_experts=None,
             shared_experts_input: torch.Tensor | None = None,
             workspace=None,
+            **kwargs,
         ) -> torch.Tensor:
+            del kwargs
             assert self.moe_kernel is not None
-            return self.moe_kernel.apply(
-                hidden_states=x,
-                w1=layer.w13_weight,
-                w2=layer.w2_weight,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                activation=layer.activation,
-                global_num_experts=layer.global_num_experts,
-                expert_map=layer.expert_map,
-                apply_router_weight_on_input=layer.apply_router_weight_on_input,
-                shared_experts=shared_experts,
-                shared_experts_input=shared_experts_input,
-                workspace=workspace,
-            )
+            call_kwargs: dict[str, Any] = {
+                "hidden_states": x,
+                "w1": layer.w13_weight,
+                "w2": layer.w2_weight,
+                "topk_weights": topk_weights,
+                "topk_ids": topk_ids,
+                "activation": layer.activation,
+                "global_num_experts": layer.global_num_experts,
+                "expert_map": layer.expert_map,
+                "apply_router_weight_on_input": layer.apply_router_weight_on_input,
+                "shared_experts": shared_experts,
+                "shared_experts_input": shared_experts_input,
+            }
+            if self._mk_accepts_workspace:
+                call_kwargs["workspace"] = workspace
+            return self.moe_kernel.apply(**call_kwargs)
 
     return LexiconV4Experts, LexiconV4MoEMethod
+
+
+def _install_qwen4_dflash_hooks() -> None:
+    """Enable DFlash / DFlash2 speculative decoding on Qwen4Exp models (zero overhead when inactive).
+
+    1. Allows `method in {"dflash", "dflash2"}` in `Qwen4ExpForConditionalGenerationConfig`.
+    2. Implements the `SupportsEagle3` auxiliary hidden-state tap contract on
+       `Qwen4ExpForConditionalGeneration` / `Qwen4ExpForCausalLM` / `Qwen4ExpModel` by
+       capturing the already-computed next-layer `attn_hyper_connection` mixed single-stream
+       `block_input` at the requested `aux_hidden_state_layers` (zero extra FLOPs or copies).
+    """
+    try:
+        from vllm.model_executor.models import config as _vllm_model_cfg
+        from vllm.models.qwen4_exp.nvidia import model as _q4_mod
+    except Exception:
+        return
+
+    # 1) Allow dflash / dflash2 in Qwen4ExpForConditionalGenerationConfig.verify_and_update_config
+    q4_cfg_cls = getattr(_vllm_model_cfg, "Qwen4ExpForConditionalGenerationConfig", None)
+    if q4_cfg_cls is not None and not getattr(q4_cfg_cls, "_lex4_dflash_cfg", False):
+        _orig_verify = q4_cfg_cls.verify_and_update_config
+
+        @staticmethod
+        def _v4_qwen4_verify_and_update_config(vllm_config):
+            spec_cfg = getattr(vllm_config, "speculative_config", None)
+            method = getattr(spec_cfg, "method", None) if spec_cfg is not None else None
+            if method in ("dflash", "dflash2"):
+                # Temporarily satisfy the stock allowlist without altering any other config fields.
+                orig_method = spec_cfg.method
+                spec_cfg.method = "mtp"
+                try:
+                    return _orig_verify(vllm_config)
+                finally:
+                    spec_cfg.method = orig_method
+            return _orig_verify(vllm_config)
+
+        q4_cfg_cls.verify_and_update_config = _v4_qwen4_verify_and_update_config
+        q4_cfg_cls._lex4_dflash_cfg = True
+
+    # 2) Wire SupportsEagle3 aux hidden-state capture on Qwen4ExpModel / CausalLM / VL
+    q4_model_cls = getattr(_q4_mod, "Qwen4ExpModel", None)
+    q4_lm_cls = getattr(_q4_mod, "Qwen4ExpForCausalLM", None)
+    q4_vl_cls = getattr(_q4_mod, "Qwen4ExpForConditionalGeneration", None)
+    if q4_model_cls is None or getattr(q4_model_cls, "_lex4_dflash_aux", False):
+        return
+
+    _orig_q4_model_forward = q4_model_cls.forward
+
+    def _v4_qwen4_model_forward(self, *args, **kwargs):
+        aux_layers = getattr(self, "aux_hidden_state_layers", ())
+        if not aux_layers:
+            return _orig_q4_model_forward(self, *args, **kwargs)
+        buf: list[torch.Tensor] = []
+        self._lex4_aux_buf = buf
+        try:
+            out = _orig_q4_model_forward(self, *args, **kwargs)
+        finally:
+            self._lex4_aux_buf = None
+        if isinstance(out, torch.Tensor):
+            return out, buf
+        return out
+
+    def _v4_set_model_aux_layers(self, layers: tuple[int, ...]) -> None:
+        layer_tuple = tuple(sorted(set(int(i) for i in layers)))
+        self.aux_hidden_state_layers = layer_tuple
+        self._lex4_aux_buf = None
+        for idx in layer_tuple:
+            if not (self.start_layer <= idx < self.end_layer):
+                continue
+            dec_layer = self.layers[idx]
+            hc = getattr(dec_layer, "attn_hyper_connection", None)
+            if hc is None or getattr(hc, "_lex4_aux_hooked", False):
+                continue
+            orig_cam = hc.combine_and_mix
+            orig_mix = hc.mix
+            model_ref = self
+
+            def _make_cam(fn, mref):
+                def _wrapped_cam(*a, **kw):
+                    hs, block_in, inj = fn(*a, **kw)
+                    buf = getattr(mref, "_lex4_aux_buf", None)
+                    if buf is not None:
+                        buf.append(block_in)
+                    return hs, block_in, inj
+                return _wrapped_cam
+
+            def _make_mix(fn, mref):
+                def _wrapped_mix(*a, **kw):
+                    hs, block_in, inj = fn(*a, **kw)
+                    buf = getattr(mref, "_lex4_aux_buf", None)
+                    if buf is not None:
+                        buf.append(block_in)
+                    return hs, block_in, inj
+                return _wrapped_mix
+
+            hc.combine_and_mix = _make_cam(orig_cam, model_ref)
+            hc.mix = _make_mix(orig_mix, model_ref)
+            hc._lex4_aux_hooked = True
+
+    q4_model_cls.aux_hidden_state_layers = ()
+    q4_model_cls.forward = _v4_qwen4_model_forward
+    q4_model_cls._set_aux_hidden_state_layers = _v4_set_model_aux_layers
+    q4_model_cls._lex4_dflash_aux = True
+
+    def _default_aux_layers(num_layers: int) -> tuple[int, ...]:
+        return (2, num_layers // 2, num_layers - 3)
+
+    if q4_lm_cls is not None and not getattr(q4_lm_cls, "_lex4_dflash_aux", False):
+        q4_lm_cls.supports_eagle3 = True
+        q4_lm_cls.has_own_lm_head = False
+        q4_lm_cls.has_own_embed_tokens = False
+        q4_lm_cls.set_aux_hidden_state_layers = lambda self, layers: self.model._set_aux_hidden_state_layers(layers)
+        q4_lm_cls.get_eagle3_default_aux_hidden_state_layers = lambda self: _default_aux_layers(len(self.model.layers))
+        q4_lm_cls._lex4_dflash_aux = True
+
+    if q4_vl_cls is not None and not getattr(q4_vl_cls, "_lex4_dflash_aux", False):
+        q4_vl_cls.supports_eagle3 = True
+        q4_vl_cls.has_own_lm_head = False
+        q4_vl_cls.has_own_embed_tokens = False
+        q4_vl_cls.set_aux_hidden_state_layers = lambda self, layers: self.language_model.set_aux_hidden_state_layers(layers)
+        q4_vl_cls.get_eagle3_default_aux_hidden_state_layers = lambda self: self.language_model.get_eagle3_default_aux_hidden_state_layers()
+        q4_vl_cls._lex4_dflash_aux = True
+
+
+def _install_sm121_cake_qsa_nvfp4_hook() -> None:
+    """Enable FlashInfer Cake QSA NVFP4 KV-cache kernels natively on SM121 (DGX Spark GB10)."""
+    if env_get("LEX4_SM121_CAKE_NVFP4", "LEXICON_SM121_CAKE_NVFP4", "1") == "0":
+        return
+    try:
+        if not torch.cuda.is_available():
+            return
+        if torch.cuda.get_device_capability(0) != (12, 1):
+            return
+        from flashinfer.experimental.cake_qsa_nvfp4 import cake_build, cake_jit
+
+        if getattr(cake_build, "_lex4_sm121_patched", False):
+            return
+
+        cake_jit.ARCH_BY_CAPABILITY[(12, 1)] = "sm_120a"
+        cake_jit.device_arch.cache_clear()
+
+        _orig_prebuilt = cake_build.prebuilt_path
+        _orig_load = cake_build.load_library
+
+        def _sm121_prebuilt(name: str) -> Path:
+            if name.endswith("_sm_120a"):
+                return cake_build._PACKAGE / "aot" / f"__lex4_force_jit_{name}.so"
+            return _orig_prebuilt(name)
+
+        def _sm121_jit_spec(name: str):
+            entry = cake_build._entry(name)
+            gen_jit_spec, get_cuda_version = cake_build._jit_toolchain(name)
+            document = cake_build.manifest()
+            cuda = cake_build._local_cuda_version(get_cuda_version)
+            raw_flags = [
+                *document["arch_flags"][entry["arch"]],
+                *entry["nvcc_flags"],
+                *cake_build._conditional_flags(entry["nvcc_flags_if"], cuda),
+            ]
+            flags = [f.replace("120a", "121a").replace("120", "121") for f in raw_flags]
+            include_dirs = [cake_build._PACKAGE / d for d in document["common"]["include_dirs"]]
+            return gen_jit_spec(
+                f"{name}_sm121a_{entry['closure_sha256'][:20]}",
+                cake_build._verified_sources(entry),
+                extra_cuda_cflags=flags,
+                extra_ldflags=list(document["common"]["link_flags"]),
+                extra_include_paths=include_dirs,
+                use_fast_math=False,
+            )
+
+        def _sm121_load(name: str):
+            if name.endswith("_sm_120a"):
+                return _sm121_jit_spec(name).build_and_load()
+            return _orig_load(name)
+
+        cake_build.prebuilt_path = _sm121_prebuilt
+        cake_build.jit_spec = _sm121_jit_spec
+        cake_build.load_library = _sm121_load
+        cake_jit.load.cache_clear()
+        cake_build._lex4_sm121_patched = True
+        print("[lexicon_v4] Cake QSA NVFP4 KV-cache native sm_121a JIT hook armed", flush=True)
+    except Exception:
+        pass
 
 
 def register():
@@ -750,6 +972,13 @@ def register():
     if flag is not None and flag != "1":
         raise ValueError(f"LEX4_ENABLED / LEXICON_V4 must be '1' or '0', got {flag!r}")
 
+    _install_sm121_cake_qsa_nvfp4_hook()
+    _install_qwen4_dflash_hooks()
+
+    from . import w8a16_dense
+
+    w8a16_dense.install_post_load_hooks()
+
     if env_get("LEX4_THINK_CTRL", "LEXICON_V4_THINK_CTRL", "") == "1":
         from . import think_ctrl
 
@@ -758,46 +987,137 @@ def register():
     if env_get("LEX4_ADAPT_GEAR", "LEXICON_ADAPT_GEAR", "") == "1":
         from .. import adapt_gear
 
-        adapt_gear.patch()
-        # Filter CUDA graph capture descriptors to the 2 active gears (e.g. d=2 -> q=3, d=7 -> q=8)
-        # and keep DFlash2 draft model capture strictly at its native uniform query width!
-        from vllm.config import CUDAGraphMode
-        from vllm.v1.worker.gpu import cudagraph_utils as _cgu
+        try:
+            adapt_gear.patch()
+            _has_acc_ctrl = True
+        except ImportError:
+            _has_acc_ctrl = False
 
-        _mgr_base = _cgu.CudaGraphManager
-        _mgr_model = _cgu.ModelCudaGraphManager
-        if not getattr(_mgr_base, "_lexicon_v4_ag_capture", False):
-            _orig_cap = _mgr_base.capture
+        if _has_acc_ctrl:
+            # Filter CUDA graph capture descriptors to the 2 active gears (e.g. d=2 -> q=3, d=7 -> q=8)
+            # and keep DFlash2 draft model capture strictly at its native uniform query width!
+            from vllm.config import CUDAGraphMode
+            from vllm.v1.worker.gpu import cudagraph_utils as _cgu
 
-            def _v4_ag_capture(self, create_forward_fn, progress_bar_desc="Capturing CUDA graphs"):
-                if isinstance(self, _mgr_model) and getattr(self, "_capture_descs", None):
-                    keep_q = adapt_gear.active_query_lens()
-                    for mode, descs in list(self._capture_descs.items()):
-                        if mode == CUDAGraphMode.FULL:
+            _mgr_base = _cgu.CudaGraphManager
+            _mgr_model = _cgu.ModelCudaGraphManager
+            if not getattr(_mgr_base, "_lexicon_v4_ag_capture", False):
+                _orig_cap = _mgr_base.capture
+
+                def _v4_ag_capture(self, create_forward_fn, progress_bar_desc="Capturing CUDA graphs"):
+                    if isinstance(self, _mgr_model) and getattr(self, "_capture_descs", None):
+                        keep_q = adapt_gear.active_query_lens()
+                        for mode, descs in list(self._capture_descs.items()):
+                            if mode == CUDAGraphMode.FULL:
+                                filtered = [
+                                    d for d in descs
+                                    if getattr(d, "uniform_token_count", None) in keep_q
+                                ]
+                                if filtered:
+                                    self._capture_descs[mode] = filtered
+                    elif (
+                        "dflash" in type(self).__name__.lower()
+                        and getattr(self, "decode_query_len", 0) > 1
+                        and getattr(self, "_capture_descs", None)
+                    ):
+                        qlen = int(self.decode_query_len)
+                        for mode, descs in list(self._capture_descs.items()):
                             filtered = [
                                 d for d in descs
-                                if getattr(d, "uniform_token_count", None) in keep_q
+                                if getattr(d, "uniform_token_count", None) in (None, qlen)
+                                and (d.num_tokens % qlen == 0)
                             ]
                             if filtered:
                                 self._capture_descs[mode] = filtered
-                elif (
-                    "dflash" in type(self).__name__.lower()
-                    and getattr(self, "decode_query_len", 0) > 1
-                    and getattr(self, "_capture_descs", None)
-                ):
-                    qlen = int(self.decode_query_len)
-                    for mode, descs in list(self._capture_descs.items()):
-                        filtered = [
-                            d for d in descs
-                            if getattr(d, "uniform_token_count", None) in (None, qlen)
-                            and (d.num_tokens % qlen == 0)
-                        ]
-                        if filtered:
-                            self._capture_descs[mode] = filtered
-                return _orig_cap(self, create_forward_fn, progress_bar_desc)
+                    return _orig_cap(self, create_forward_fn, progress_bar_desc)
 
-            _mgr_base.capture = _v4_ag_capture
-            _mgr_base._lexicon_v4_ag_capture = True
+                _mgr_base.capture = _v4_ag_capture
+                _mgr_base._lexicon_v4_ag_capture = True
+        else:
+            # Modern vLLM dynamic_sd_lookup single-stream 2-gear controller (uses already-captured d=low/high graphs!)
+            try:
+                from vllm.v1.core.sched import scheduler as _sched_mod
+
+                if not getattr(_sched_mod.Scheduler, "_lex4_dyn_gear_hook", False):
+                    _cfg = adapt_gear.read_config()
+                    _win = int(env_get("LEX4_ADAPT_WINDOW", "LEXICON_ADAPT_WINDOW", "12"))
+                    _orig_ufo = _sched_mod.Scheduler.update_from_output
+
+                    def _v4_dyn_gear_ufo(self_sched, scheduler_output, model_runner_output, *a, **kw):
+                        res = _orig_ufo(self_sched, scheduler_output, model_runner_output, *a, **kw)
+                        lut = getattr(self_sched, "dynamic_sd_lookup", None)
+                        if lut is None or len(lut) < 2:
+                            return res
+                        st = getattr(self_sched, "_lex4_gear_st", None)
+                        if st is None:
+                            st = {"steps": 0, "drafts": 0, "dtok": 0, "acc": 0, "streak": 0, "req_id": None}
+                            self_sched._lex4_gear_st = st
+                        high_d = min(_cfg["high"], int(getattr(self_sched, "num_spec_tokens", _cfg["high"])))
+                        low_d = min(_cfg["low"], high_d)
+                        sched_toks = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
+                        if len(sched_toks) != 1:
+                            if lut[1] != high_d:
+                                lut[1] = high_d
+                            st["steps"] = st["drafts"] = st["dtok"] = st["acc"] = st["streak"] = 0
+                            st["req_id"] = None
+                            return res
+                        only_rid = next(iter(sched_toks.keys()))
+                        if only_rid != st["req_id"] or getattr(scheduler_output, "scheduled_new_reqs", None):
+                            lut[1] = high_d
+                            st["steps"] = st["drafts"] = st["dtok"] = st["acc"] = st["streak"] = 0
+                            st["req_id"] = only_rid
+                            return res
+                        # Harvest spec_decoding_stats from outputs dict
+                        sd_stats = None
+                        if isinstance(res, dict):
+                            for eo in res.values():
+                                ss = getattr(eo, "scheduler_stats", None)
+                                sds = getattr(ss, "spec_decoding_stats", None) if ss is not None else None
+                                if sds is not None and getattr(sds, "num_drafts", 0) > 0:
+                                    sd_stats = sds
+                                    break
+                        if sd_stats is None:
+                            return res
+                        nd = int(sd_stats.num_drafts)
+                        nt = int(sd_stats.num_draft_tokens)
+                        na = int(sd_stats.num_accepted_tokens)
+                        cur_d = int(lut[1])
+                        if nd <= 0 or abs((nt / nd) - cur_d) > 0.25:
+                            return res
+                        st["steps"] += 1
+                        st["drafts"] += nd
+                        st["dtok"] += nt
+                        st["acc"] += na
+                        if st["steps"] >= _win:
+                            mean_acc = st["acc"] / st["drafts"]
+                            mean_dr = st["dtok"] / st["drafts"]
+                            new_d, fill, new_streak = adapt_gear.next_gear_hysteresis(
+                                cur_d, mean_acc, mean_dr, st["streak"],
+                                low=low_d, high=high_d,
+                                down_ratio=_cfg["down_ratio"], up_ratio=_cfg["up_ratio"],
+                                down_instant=_cfg["down_instant"], up_instant=_cfg["up_instant"],
+                                confirm_down=_cfg["confirm_down"], confirm_up=_cfg["confirm_up"],
+                            )
+                            st["streak"] = new_streak
+                            st["steps"] = st["drafts"] = st["dtok"] = st["acc"] = 0
+                            if new_d != cur_d:
+                                lut[1] = new_d
+                                print(
+                                    f"[lex4_adapt_gear] single-stream shift {cur_d} -> {new_d} "
+                                    f"(fill={100.0 * fill:.1f}%, acc={mean_acc:.2f}/{mean_dr:.2f})",
+                                    flush=True,
+                                )
+                        return res
+
+                    _sched_mod.Scheduler.update_from_output = _v4_dyn_gear_ufo
+                    _sched_mod.Scheduler._lex4_dyn_gear_hook = True
+                    print(
+                        f"[lex4_adapt_gear] armed single-stream dynamic_sd_lookup controller "
+                        f"(low={_cfg['low']}, high={_cfg['high']}, win={_win})",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[lex4_adapt_gear] WARNING: could not install dynamic_sd_lookup hook: {exc}", flush=True)
 
     from vllm.config import get_current_vllm_config
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -817,23 +1137,49 @@ def register():
 
     made: dict[str, Any] = {}
 
-    def _get_method(layer):
+    def _get_method(layer, moe_config=None):
         if "method" not in made:
             made["method"] = _build_classes()[1]
-        return made["method"](layer.moe_config)
+        cfg = moe_config if moe_config is not None else layer.moe_config
+        return made["method"](cfg)
 
     def _should_claim(layer, prefix: str) -> bool:
         if not isinstance(layer, RoutedExperts):
             return False
+        idx = _extract_trunk_layer_index(prefix)
+        if idx is None:
+            return False
         cfg = get_current_vllm_config()
         model_path = str(cfg.model_config.model)
         layers = _get_manifest_layers(model_path)
-        if not layers:
-            return False
-        m = re.search(r"(?:^|\.)layers\.(\d+)\.", prefix)
-        return bool(m and int(m.group(1)) in layers)
+        return bool(layers and idx in layers)
 
     patched = []
+
+    # 1) Universal hook on RoutedExperts._get_quant_method (handles unquantized BF16 checkpoints
+    #    where quant_config=None, e.g. Qwen/Qwen4-35B-A3B, as well as any future quant_config!)
+    if hasattr(RoutedExperts, "_get_quant_method") and not getattr(RoutedExperts, "_lexicon_v4_qm", False):
+        _orig_re_get_qm = RoutedExperts._get_quant_method
+        _orig_re_sig = inspect.signature(_orig_re_get_qm)
+
+        def _v4_re_get_quant_method(self, *args, **kwargs):
+            try:
+                bound = _orig_re_sig.bind(self, *args, **kwargs)
+                bound.apply_defaults()
+                prefix = str(bound.arguments.get("prefix", ""))
+                moe_cfg = bound.arguments.get("moe_config", getattr(self, "moe_config", None))
+            except Exception:
+                prefix = str(kwargs.get("prefix", args[0] if args else ""))
+                moe_cfg = kwargs.get("moe_config", getattr(self, "moe_config", None))
+            if _should_claim(self, prefix):
+                return _get_method(self, moe_config=moe_cfg)
+            return _orig_re_get_qm(self, *args, **kwargs)
+
+        RoutedExperts._get_quant_method = _v4_re_get_quant_method
+        RoutedExperts._lexicon_v4_qm = True
+        patched.append("RoutedExperts._get_quant_method")
+
+    # 2) Legacy QuantizationConfig hooks (full backward compatibility for older vLLM builds)
     for cfg_cls in (modelopt.ModelOptMixedPrecisionConfig, fp8.Fp8Config):
         if getattr(cfg_cls, "_lexicon_v4", False):
             continue

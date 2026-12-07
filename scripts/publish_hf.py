@@ -47,10 +47,13 @@ def main() -> int:
         print("ERROR: Model card still contains '*measuring...*' placeholders! Update benchmarks before publishing.", file=sys.stderr)
         return 1
 
-    required = ["lex4-manifest.json", "expert_priority.json", "rtaq_pin_experts.json", "config.json", "tokenizer.json"]
+    required = ["lex4-manifest.json", "config.json"]
     missing = [f for f in required if not (model_dir / f).is_file()]
     if missing:
         print(f"ERROR: Missing required files in {model_dir}: {missing}", file=sys.stderr)
+        return 1
+    if not ((model_dir / "tokenizer.json").is_file() or (model_dir / "tokenizer_config.json").is_file()):
+        print(f"ERROR: Missing tokenizer.json / tokenizer_config.json in {model_dir}", file=sys.stderr)
         return 1
 
     lex4_files = sorted(p.name for p in model_dir.glob("lex4-layer-*.lex4"))
@@ -67,7 +70,9 @@ def main() -> int:
     all_files = sorted(
         p.name
         for p in model_dir.iterdir()
-        if p.is_file() and p.name not in ("README.md", ".gitattributes") and not p.name.startswith("._")
+        if p.is_file()
+        and p.name not in ("README.md", ".gitattributes")
+        and not p.name.startswith(".")
     )
     meta_files = [f for f in all_files if not f.startswith("lex4-layer-") and not f.endswith(".safetensors")]
     safe_files = [f for f in all_files if f.endswith(".safetensors")]

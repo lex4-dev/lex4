@@ -23,7 +23,8 @@ import torch
 MAGIC = b"LEX4"
 VERSION = 1
 VERSION_TRELLIS = 2
-SUPPORTED_VERSIONS = (1, 2)
+VERSION_TRELLIS_V3 = 3
+SUPPORTED_VERSIONS = (1, 2, 3)
 BLOCK_ALIGN = 4096
 
 TIER_SPECS = {
@@ -42,6 +43,24 @@ TRELLIS_TIER_SPECS = {
     4: {"name": "trellis_l14_40", "bpw": 4.0, "vec_dim": 2, "b_step": 8, "n_centroids": 256},
 }
 
+TRELLIS_V3_TIER_SPECS = {
+    0: {"name": "trellis_v3_20", "bpw": 2.0, "vec_dim": 2, "b_step": 4,  "n_centroids": 256},
+    1: {"name": "trellis_v3_25", "bpw": 2.5, "vec_dim": 2, "b_step": 5,  "n_centroids": 256},
+    2: {"name": "trellis_v3_30", "bpw": 3.0, "vec_dim": 2, "b_step": 6,  "n_centroids": 256},
+    3: {"name": "trellis_v3_35", "bpw": 3.5, "vec_dim": 2, "b_step": 7,  "n_centroids": 256},
+    4: {"name": "trellis_v3_40", "bpw": 4.0, "vec_dim": 2, "b_step": 8,  "n_centroids": 256},
+    5: {"name": "trellis_v3_45", "bpw": 4.5, "vec_dim": 2, "b_step": 9,  "n_centroids": 256},
+    6: {"name": "trellis_v3_50", "bpw": 5.0, "vec_dim": 2, "b_step": 10, "n_centroids": 256},
+}
+
+
+def is_trellis_codec(codec: str) -> bool:
+    return codec in ("trellis_l14", "trellis_l14_v3")
+
+
+def codec_num_tiers(codec: str) -> int:
+    return 7 if codec == "trellis_l14_v3" else 5
+
 
 def align_up(n: int, align: int = BLOCK_ALIGN) -> int:
     return ((int(n) + align - 1) // align) * align
@@ -59,7 +78,7 @@ def matrix_payload_bytes(
     assert K % 64 == 0
     if group_size > 0:
         assert K % group_size == 0
-    if codec == "trellis_l14":
+    if is_trellis_codec(codec):
         assert K % 128 == 0
         K128 = K // 128
         W64 = 4 + int(tier)
@@ -109,7 +128,7 @@ def serialize_matrix_payload(
             parts.append(b"\x00" * pad)
 
     _add(p0)
-    if codec != "trellis_l14":
+    if not is_trellis_codec(codec):
         if tier in (1, 2, 3):
             assert p1 is not None
             _add(p1)
@@ -144,7 +163,7 @@ def deserialize_matrix_payload(
         cur += align_up(nbytes, 16)
         return arr
 
-    if codec == "trellis_l14":
+    if is_trellis_codec(codec):
         K128 = K // 128
         W64 = 4 + int(tier)
         p0 = _take((K128, W64, N), np.int64)
@@ -245,12 +264,19 @@ def write_v4_layer(
 ) -> dict[str, Any]:
     """Write a self-describing, O_DIRECT-aligned `.lex4` layer file atomically.
 
-    `codec`: `"symvq"` (version 1) or `"trellis_l14"` (version 2).
+    `codec`: `"symvq"` (version 1), `"trellis_l14"` (version 2), or `"trellis_l14_v3"` (version 3).
     `expert_blobs`: list of length `num_experts`, each `(tier_fc1, tier_fc2, raw_payload_bytes)`.
     """
     assert len(expert_blobs) == num_experts
-    ver_num = VERSION_TRELLIS if codec == "trellis_l14" else VERSION
-    specs_map = TRELLIS_TIER_SPECS if codec == "trellis_l14" else TIER_SPECS
+    if codec == "trellis_l14_v3":
+        ver_num = VERSION_TRELLIS_V3
+        specs_map = TRELLIS_V3_TIER_SPECS
+    elif codec == "trellis_l14":
+        ver_num = VERSION_TRELLIS
+        specs_map = TRELLIS_TIER_SPECS
+    else:
+        ver_num = VERSION
+        specs_map = TIER_SPECS
     # Build metadata blob (signs + codebooks + optional #6A) stored right after JSON header
     meta_parts: list[bytes] = []
     meta_cursor = 0
@@ -270,9 +296,15 @@ def write_v4_layer(
     rot_meta = {"type": "shared_rht128", "s_in_off": sin_off, "s_in_len": sin_len, "s_mid_off": smid_off, "s_mid_len": smid_len}
 
     cb_meta: dict[str, Any] = {}
-    for tid, (cb_u8, cb_sc) in sorted(codebooks_blob.items()):
-        co, cl = _add_meta(cb_u8.astype(np.uint8))
-        cb_meta[str(tid)] = {**specs_map[tid], "offset": co, "length": cl, "cb_scale": float(cb_sc)}
+    for tid, (cb_arr, cb_sc) in sorted(codebooks_blob.items()):
+        if codec == "trellis_l14_v3":
+            co, cl = _add_meta(cb_arr.astype(np.uint16))
+            cb_meta[str(tid)] = {
+                **specs_map[tid], "offset": co, "length": cl, "cb_scale": float(cb_sc), "lut_dtype": "bfloat16"
+            }
+        else:
+            co, cl = _add_meta(cb_arr.astype(np.uint8))
+            cb_meta[str(tid)] = {**specs_map[tid], "offset": co, "length": cl, "cb_scale": float(cb_sc)}
 
     r6a_meta = None
     if residual_6a_blobs is not None:
@@ -349,7 +381,12 @@ class V4LayerFile:
             if ver not in SUPPORTED_VERSIONS:
                 raise ValueError(f"Unsupported .lex4 version {ver}")
             self.header = LayerHeader.from_dict(json.loads(fh.read(jlen).decode("utf-8")))
-            self.codec = "trellis_l14" if int(ver) == VERSION_TRELLIS else "symvq"
+            if int(ver) == VERSION_TRELLIS_V3:
+                self.codec = "trellis_l14_v3"
+            elif int(ver) == VERSION_TRELLIS:
+                self.codec = "trellis_l14"
+            else:
+                self.codec = "symvq"
             self.meta_offset = int(meta_off)
             fh.seek(self.meta_offset)
             self._meta_raw = fh.read(self.header.data_offset - self.meta_offset)
@@ -378,6 +415,11 @@ class V4LayerFile:
 
     def read_codebook(self, tier_id: int) -> tuple[np.ndarray, float]:
         cm = self.header.codebooks[str(tier_id)]
+        if self.codec == "trellis_l14_v3":
+            arr = np.frombuffer(
+                self._meta_raw, dtype=np.uint16, count=cm["n_centroids"], offset=cm["offset"]
+            ).copy()
+            return arr.reshape(cm["n_centroids"]), float(cm["cb_scale"])
         arr = np.frombuffer(self._meta_raw, dtype=np.uint8, count=cm["length"], offset=cm["offset"]).copy()
         if self.codec == "trellis_l14":
             return arr.reshape(cm["n_centroids"]), float(cm["cb_scale"])

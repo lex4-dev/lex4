@@ -1084,3 +1084,410 @@ def ldlq_quantize_trellis_l14(
     else:
         sc_out = rms.squeeze(-1).to(torch.float16).contiguous()
     return Q, p0_soa, sc_out
+
+
+# ---------------------------------------------------------------------------
+# 5. Lexicon v4.4 ("Lex4 v3") High-Precision 7-Tier Trellis-L14 Codec (2.0..5.0 bpw)
+#    - Exact 256-entry BF16 inverse-CDF Gaussian LUT (512 B, ~53 dB LUT floor, zero FP8 snapping!)
+#    - Fresh Steele-Vigna LCG multiplier 0xD1342543 (+ 0x9E3779B1 Weyl add)
+#    - 7 half-bit tiers: tier=0..6 -> b_step=4..10 -> 2.0 / 2.5 / 3.0 / 3.5 / 4.0 / 4.5 / 5.0 bpw
+#    - Empirically optimal per-tier codebook radius `beta` absorbed into per-row FP16 scale!
+# ---------------------------------------------------------------------------
+
+TRELLIS_V3_MULT = 0xD1342543
+TRELLIS_V3_ADD = 0x9E3779B1
+TRELLIS_V3_GAUSS_MSE = (0.07250, 0.03650, 0.01985, 0.01028, 0.00521, 0.00264, 0.00149)
+TRELLIS_V3_OPT_BETA = (1.00, 1.04, 1.08, 1.12, 1.14, 1.20, 1.26)
+
+_VITERBI_L14_V3_CUDA_SRC = r"""
+#include <torch/extension.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_fp16.h>
+#include <stdint.h>
+
+template <int B_STEP>
+__global__ void __launch_bounds__(512, 2)
+viterbi_l14_v3_pack_kernel(
+    const float* __restrict__ X,       // [B, 64, 2] normalized inputs (128 weights per row)
+    const float* __restrict__ g_lut,   // [256] exact BF16-rounded unit-variance Gaussian LUT in FP32
+    uint8_t* __restrict__ back_all,    // [B, 64, BACK_BYTES] L2-cached traceback scratch
+    float* __restrict__ Q_raw_out,     // [B, 64, 2] exact unscaled g_lut outputs (WITHOUT beta!)
+    uint64_t* __restrict__ words_out,  // [B, B_STEP] packed reverse-order bitstream (c[63] @ bit 0 .. c[0] @ top)
+    int B, float beta
+) {
+    extern __shared__ uint8_t smem[];
+    constexpr int S = 16384;
+    constexpr int T = 64;
+    constexpr int K_in = 1 << B_STEP;
+    constexpr int S_shift = S >> B_STEP;
+    constexpr int BACK_BYTES = (B_STEP == 4) ? 512 : ((B_STEP <= 8) ? S_shift : (S_shift * 2));
+    constexpr int W64 = B_STEP;  // 64 * B_STEP bits / 64 = B_STEP uint64s (4..10)
+    constexpr uint32_t MULT = 0xD1342543u;
+    constexpr uint32_t ADD  = 0x9E3779B1u;
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int tid = threadIdx.x;
+
+    __shared__ float s_glut_raw[256];
+    __shared__ float s_glut_b[256];
+    __shared__ float s_e0[256];
+    __shared__ float s_e1[256];
+    __shared__ float s_gmin[16];
+    if (tid < 256) {
+        float gv = g_lut[tid];
+        s_glut_raw[tid] = gv;
+        s_glut_b[tid] = beta * gv;
+    }
+
+    __half* cost = reinterpret_cast<__half*>(smem);
+    __half2* cost2 = reinterpret_cast<__half2*>(smem);
+    float* min_c = reinterpret_cast<float*>(smem + S * sizeof(__half));
+    uint8_t* back_b = back_all + (size_t)b * T * BACK_BYTES;
+
+    const __half2 INF_H2 = __halves2half2(__float2half(60000.0f), __float2half(60000.0f));
+    #pragma unroll 4
+    for (int i = tid; i < (S >> 1); i += 512) {
+        cost2[i] = (i == 0) ? __halves2half2(__float2half(0.0f), __float2half(60000.0f)) : INF_H2;
+    }
+    __syncthreads();
+
+    const float* xb = X + (size_t)b * T * 2;
+
+    for (int t = 0; t < T; ++t) {
+        const float x0 = xb[t * 2 + 0];
+        const float x1 = xb[t * 2 + 1];
+
+        if (tid < 256) {
+            float g = s_glut_b[tid];
+            float d0 = g - x0;
+            float d1 = g - x1;
+            s_e0[tid] = d0 * d0;
+            s_e1[tid] = d1 * d1;
+        }
+
+        float local_min = 1e30f;
+        if constexpr (B_STEP == 4) {
+            float b0 = 1e30f, b1 = 1e30f;
+            int h0 = 0, h1 = 0;
+            #pragma unroll
+            for (int hi = 0; hi < 16; ++hi) {
+                float2 v = __half22float2(cost2[tid + hi * 512]);
+                if (v.x < b0) { b0 = v.x; h0 = hi; }
+                if (v.y < b1) { b1 = v.y; h1 = hi; }
+            }
+            min_c[tid * 2 + 0] = b0;
+            min_c[tid * 2 + 1] = b1;
+            back_b[t * 512 + tid] = (uint8_t)((h0 & 0xF) | ((h1 & 0xF) << 4));
+            local_min = fminf(b0, b1);
+        } else if constexpr (B_STEP == 5) {
+            float bv = 1e30f;
+            int bh = 0;
+            #pragma unroll 8
+            for (int hi = 0; hi < 32; ++hi) {
+                float v = __half2float(cost[tid + hi * 512]);
+                if (v < bv) { bv = v; bh = hi; }
+            }
+            min_c[tid] = bv;
+            back_b[t * 512 + tid] = (uint8_t)bh;
+            local_min = bv;
+        } else {
+            // Cooperative 512-thread sub-warp argmin for B_STEP = 6..10 (G = 2, 4, 8, 16, 32 <= warpSize!)
+            constexpr int G = 512 / S_shift;
+            const int p = tid / G;
+            const int sub = tid % G;
+            float bv = 1e30f;
+            int bh = 0;
+            #pragma unroll 8
+            for (int hi = sub; hi < K_in; hi += G) {
+                float v = __half2float(cost[p + hi * S_shift]);
+                if (v < bv) { bv = v; bh = hi; }
+            }
+            #pragma unroll
+            for (int off = G >> 1; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0xffffffff, bv, off);
+                int oh = __shfl_down_sync(0xffffffff, bh, off);
+                if (ov < bv || (ov == bv && oh < bh)) { bv = ov; bh = oh; }
+            }
+            if (sub == 0) {
+                min_c[p] = bv;
+                if constexpr (B_STEP <= 8) {
+                    back_b[t * BACK_BYTES + p] = (uint8_t)bh;
+                } else {
+                    reinterpret_cast<uint16_t*>(back_b + t * BACK_BYTES)[p] = (uint16_t)bh;
+                }
+                local_min = bv;
+            }
+        }
+
+        for (int off = 16; off > 0; off >>= 1) {
+            local_min = fminf(local_min, __shfl_down_sync(0xffffffff, local_min, off));
+        }
+        if ((tid & 31) == 0) s_gmin[tid >> 5] = local_min;
+        __syncthreads();
+        if (tid == 0) {
+            float gm = s_gmin[0];
+            #pragma unroll
+            for (int w = 1; w < 16; ++w) gm = fminf(gm, s_gmin[w]);
+            s_gmin[0] = gm;
+        }
+        __syncthreads();
+        const float gm = s_gmin[0];
+
+        #pragma unroll 4
+        for (int idx = tid; idx < (S >> 1); idx += 512) {
+            const uint32_t s0 = static_cast<uint32_t>(idx) << 1;
+            const float bc = min_c[s0 >> B_STEP] - gm;
+            const uint32_t u0 = s0 * MULT + ADD;
+            const uint32_t u1 = u0 + MULT;
+            float nc0 = fminf(bc + s_e0[u0 >> 24] + s_e1[(u0 >> 16) & 0xFFu], 60000.0f);
+            float nc1 = fminf(bc + s_e0[u1 >> 24] + s_e1[(u1 >> 16) & 0xFFu], 60000.0f);
+            cost2[idx] = __floats2half2_rn(nc0, nc1);
+        }
+        __syncthreads();
+    }
+
+    __shared__ float s_best_v[16];
+    __shared__ int s_best_s[16];
+    float bv = 1e30f;
+    int bs = 0;
+    for (int idx = tid; idx < (S >> 1); idx += 512) {
+        float2 v = __half22float2(cost2[idx]);
+        if (v.x < bv) { bv = v.x; bs = idx * 2; }
+        if (v.y < bv) { bv = v.y; bs = idx * 2 + 1; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffff, bv, off);
+        int os = __shfl_down_sync(0xffffffff, bs, off);
+        if (ov < bv) { bv = ov; bs = os; }
+    }
+    if ((tid & 31) == 0) { s_best_v[tid >> 5] = bv; s_best_s[tid >> 5] = bs; }
+    __syncthreads();
+    if (tid == 0) {
+        float gv = s_best_v[0]; int gs = s_best_s[0];
+        for (int w = 1; w < 16; ++w) {
+            if (s_best_v[w] < gv) { gv = s_best_v[w]; gs = s_best_s[w]; }
+        }
+        float* qb = Q_raw_out + (size_t)b * T * 2;
+        uint32_t* w32 = reinterpret_cast<uint32_t*>(words_out + (size_t)b * W64);
+        uint64_t bit_acc = 0ull;
+        int bit_cnt = 0;
+        int wi = 0;
+        int cur = gs;
+        constexpr int mask_c = K_in - 1;
+        for (int t = T - 1; t >= 0; --t) {
+            uint32_t u = (uint32_t)cur * MULT + ADD;
+            qb[t * 2 + 0] = s_glut_raw[u >> 24];
+            qb[t * 2 + 1] = s_glut_raw[(u >> 16) & 0xFFu];
+            uint64_t code = static_cast<uint64_t>(cur & mask_c);
+            bit_acc |= (code << bit_cnt);
+            bit_cnt += B_STEP;
+            if (bit_cnt >= 32) {
+                w32[wi++] = static_cast<uint32_t>(bit_acc & 0xFFFFFFFFull);
+                bit_acc >>= 32;
+                bit_cnt -= 32;
+            }
+            int p = cur >> B_STEP;
+            int hi;
+            if constexpr (B_STEP == 4) {
+                uint8_t byte = back_b[t * 512 + (p >> 1)];
+                hi = (p & 1) ? (byte >> 4) : (byte & 0xF);
+            } else if constexpr (B_STEP <= 8) {
+                hi = (int)back_b[t * BACK_BYTES + p];
+            } else {
+                hi = (int)reinterpret_cast<const uint16_t*>(back_b + t * BACK_BYTES)[p];
+            }
+            cur = p + hi * S_shift;
+        }
+        if (bit_cnt > 0) {
+            w32[wi++] = static_cast<uint32_t>(bit_acc & 0xFFFFFFFFull);
+        }
+    }
+}
+
+template <int B_STEP>
+static void launch_viterbi_l14_v3(
+    const float* X, const float* g_lut, uint8_t* back_all,
+    float* Q_raw, uint64_t* words, int B, float beta, cudaStream_t stream
+) {
+    constexpr int S_shift = 16384 >> B_STEP;
+    constexpr size_t smem_bytes = 16384 * sizeof(__half) + S_shift * sizeof(float);
+    viterbi_l14_v3_pack_kernel<B_STEP><<<B, 512, smem_bytes, stream>>>(
+        X, g_lut, back_all, Q_raw, words, B, beta
+    );
+}
+
+std::vector<torch::Tensor> viterbi_l14_v3_pack_cuda(
+    torch::Tensor X, torch::Tensor g_lut, torch::Tensor back_buf, int b_step, float beta
+) {
+    TORCH_CHECK(X.dim() == 3 && X.size(1) == 64 && X.size(2) == 2, "X must be [B, 64, 2]");
+    TORCH_CHECK(b_step >= 4 && b_step <= 10, "b_step must be in 4..10");
+    int B = (int)X.size(0);
+    size_t s_shift = (size_t)(16384 >> b_step);
+    size_t back_bytes = (b_step == 4) ? 512 : ((b_step <= 8) ? s_shift : (s_shift * 2));
+    size_t need = (size_t)B * 64 * back_bytes;
+    TORCH_CHECK((size_t)back_buf.numel() >= need, "back_buf too small");
+    auto Q_raw = torch::empty_like(X);
+    auto words = torch::empty({B, b_step}, X.options().dtype(torch::kInt64));
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    const float* xp = X.data_ptr<float>();
+    const float* gp = g_lut.data_ptr<float>();
+    uint8_t* bp = back_buf.data_ptr<uint8_t>();
+    float* qp = Q_raw.data_ptr<float>();
+    uint64_t* wp = reinterpret_cast<uint64_t*>(words.data_ptr<int64_t>());
+    switch (b_step) {
+        case 4:  launch_viterbi_l14_v3<4>(xp, gp, bp, qp, wp, B, beta, stream); break;
+        case 5:  launch_viterbi_l14_v3<5>(xp, gp, bp, qp, wp, B, beta, stream); break;
+        case 6:  launch_viterbi_l14_v3<6>(xp, gp, bp, qp, wp, B, beta, stream); break;
+        case 7:  launch_viterbi_l14_v3<7>(xp, gp, bp, qp, wp, B, beta, stream); break;
+        case 8:  launch_viterbi_l14_v3<8>(xp, gp, bp, qp, wp, B, beta, stream); break;
+        case 9:  launch_viterbi_l14_v3<9>(xp, gp, bp, qp, wp, B, beta, stream); break;
+        case 10: launch_viterbi_l14_v3<10>(xp, gp, bp, qp, wp, B, beta, stream); break;
+    }
+    return {Q_raw, words};
+}
+"""
+
+_VITERBI_V3_EXT_CACHE = None
+
+
+def get_viterbi_l14_v3_ext():
+    global _VITERBI_V3_EXT_CACHE
+    if _VITERBI_V3_EXT_CACHE is None:
+        import os
+        from torch.utils.cpp_extension import load_inline
+        arch = (os.environ.get("LEX4_CUDA_ARCH") or os.environ.get("LEXICON_CUDA_ARCH") or "").strip()
+        if not arch:
+            maj, mn = torch.cuda.get_device_capability()
+            arch = f"sm_{maj}{mn}a" if maj >= 9 else f"sm_{maj}{mn}"
+        base_dir = (
+            os.environ.get("LEX4_EXT_CACHE")
+            or os.environ.get("LEXICON_V4_EXT_CACHE")
+            or os.environ.get("TORCH_EXTENSIONS_DIR")
+            or "/tmp/lex4_ext"
+        )
+        build_dir = os.path.join(base_dir, "viterbi_l14_v3")
+        os.makedirs(build_dir, exist_ok=True)
+        _VITERBI_V3_EXT_CACHE = load_inline(
+            name="lexicon_v44_viterbi_l14_v3",
+            cpp_sources="std::vector<torch::Tensor> viterbi_l14_v3_pack_cuda(torch::Tensor, torch::Tensor, torch::Tensor, int, float);",
+            cuda_sources=_VITERBI_L14_V3_CUDA_SRC,
+            functions=["viterbi_l14_v3_pack_cuda"],
+            extra_cuda_cflags=["-O3", f"-arch={arch}", "--use_fast_math"],
+            build_directory=build_dir,
+            verbose=False,
+        )
+    return _VITERBI_V3_EXT_CACHE
+
+
+def build_trellis_v3_lut(device: torch.device | str = "cuda") -> tuple[torch.Tensor, torch.Tensor]:
+    """Canonical 256-entry exact BF16 inverse-CDF Gaussian LUT shared across all 7 Lex4 v3 tiers.
+
+    Returns `(g_bf16_u16 [256] uint16, g_f32 [256] float32)` where `g_f32 == g_bf16_u16.view(bfloat16).float()`.
+    """
+    dev = torch.device(device)
+    p = (torch.arange(256, device=dev, dtype=torch.float64) + 0.5) / 256.0
+    g_exact = (math.sqrt(2.0) * torch.erfinv(2.0 * p - 1.0)).float()
+    g_exact = g_exact / g_exact.pow(2).mean().sqrt()
+    g_bf16 = g_exact.to(torch.bfloat16).contiguous()
+    g_bf16_u16 = g_bf16.view(torch.uint16).contiguous()
+    g_f32 = g_bf16.to(torch.float32).contiguous()
+    return g_bf16_u16, g_f32
+
+
+@torch.no_grad()
+def unpack_trellis_v3_soa_ref(
+    p0_u64: torch.Tensor,
+    g_f32: torch.Tensor,
+    tier: int,
+    w_sc: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Bit-exact Python reference decoder for `[K//128, 4+tier, N]` uint64/int64 SOA Lex4 v3 payload."""
+    K128, W64, N = p0_u64.shape
+    b_step = 4 + int(tier)
+    assert W64 == b_step and 4 <= b_step <= 10
+    W32 = 2 * W64
+    dev = p0_u64.device
+    u64 = p0_u64.permute(0, 2, 1).contiguous()
+    w32 = u64.view(torch.int32).to(torch.int64) & 0xFFFFFFFF  # [K128, N, W32]
+    out = torch.empty((N, K128, 64, 2), device=dev, dtype=torch.float32)
+    g_lut = g_f32.to(dev)
+    for t in range(64):
+        bit_off = (63 - t) * b_step
+        wi = bit_off >> 5
+        sh = bit_off & 31
+        w_lo = w32[:, :, wi]
+        if wi + 1 < W32 and sh > 0:
+            w_hi = w32[:, :, wi + 1]
+            s = ((w_lo >> sh) | (w_hi << (32 - sh))) & 0x3FFF
+        else:
+            s = (w_lo >> sh) & 0x3FFF
+        u = ((s * TRELLIS_V3_MULT) + TRELLIS_V3_ADD) & 0xFFFFFFFF
+        i0 = (u >> 24) & 0xFF
+        i1 = (u >> 16) & 0xFF
+        out[:, :, t, 0] = g_lut[i0].t()
+        out[:, :, t, 1] = g_lut[i1].t()
+    out = out.reshape(N, K128 * 128)
+    if w_sc is not None:
+        out = out * w_sc.to(dev, dtype=torch.float32).unsqueeze(1)
+    return out
+
+
+@torch.no_grad()
+def ldlq_quantize_trellis_v3(
+    W: torch.Tensor,
+    tier: int,
+    g_f32: torch.Tensor,
+    *,
+    L_unit_cached: torch.Tensor | None = None,
+    refit_H: torch.Tensor | None = None,
+    beta: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Block-128 LDLQ + On-Chip SMEM Viterbi-L14 v3 (tiers 0..6, 2.0..5.0 bpw) + Closed-Form FP16 Refit.
+
+    Applies optimal per-tier radius `beta` during Viterbi search and absorbs `beta` cleanly into
+    the per-row FP16 scale `w_sc` so runtime decoding has ZERO extra scale overhead!
+    Returns `(Q [M, K] f32, p0_soa [K//128, 4+tier, M] int64, w_sc [M] fp16)`.
+    """
+    dev = W.device
+    M, K = W.shape
+    assert K % 128 == 0
+    tier_i = int(tier)
+    assert 0 <= tier_i <= 6, f"Lex4 v3 tier must be in 0..6, got {tier_i}"
+    b_step = 4 + tier_i
+    beta_use = float(TRELLIS_V3_OPT_BETA[tier_i]) if beta is None else float(beta)
+    K128 = K // 128
+    ext = get_viterbi_l14_v3_ext()
+
+    W_orig = W.float().contiguous()
+    Wf = W_orig.clone()
+    rms = W_orig.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+    rms = rms.to(torch.float16).to(torch.float32)
+
+    Q_raw = torch.empty_like(W_orig)
+    p0_soa = torch.empty((K128, b_step, M), device=dev, dtype=torch.int64)
+    s_shift = 16384 >> b_step
+    back_bytes = 512 if b_step == 4 else (s_shift if b_step <= 8 else s_shift * 2)
+    back_buf = _get_viterbi_back_buf(M * 64 * back_bytes, dev)
+
+    for tile in range(K128 - 1, -1, -1):
+        j0 = tile * 128
+        j1 = j0 + 128
+        X_in = (Wf[:, j0:j1] / rms).reshape(M, 64, 2).contiguous()
+        q_raw, words_bw = ext.viterbi_l14_v3_pack_cuda(X_in, g_f32, back_buf, b_step, beta_use)
+        q_raw = q_raw.reshape(M, 128)
+        Q_raw[:, j0:j1] = q_raw
+        p0_soa[tile] = words_bw.t().contiguous()
+        if L_unit_cached is not None and j0 > 0:
+            q_blk = q_raw * (rms * beta_use)
+            err_true = W_orig[:, j0:j1] - q_blk
+            Wf[:, :j0].addmm_(err_true, L_unit_cached[j0:j1, :j0])
+
+    if refit_H is not None:
+        Q, c_refit = refit_g128_scales(
+            W_orig, Q_raw, refit_H, group_size=K, scale_dtype="fp16", return_scales=True
+        )
+        sc_out = c_refit.squeeze(-1).to(torch.float16).contiguous()
+    else:
+        sc_out = (rms * beta_use).squeeze(-1).to(torch.float16).contiguous()
+        Q = Q_raw * sc_out.float().unsqueeze(-1)
+    return Q, p0_soa, sc_out

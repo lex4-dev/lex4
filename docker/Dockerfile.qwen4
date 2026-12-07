@@ -1,0 +1,57 @@
+# Lex4 DGX Spark (Blackwell SM121a) Container — Qwen4-35B-A3B (`qwen4_moe` Day-0 vLLM)
+#
+# Layers the Apache-2.0 Lex4 engine and pre-compiled SM121a CUDA/PTX extensions directly on
+# top of the official ARM64 CUDA 13.2 vLLM Qwen4 image (`vllm/vllm-openai:qwen4-arm64-cu132`).
+#
+# Build on DGX Spark (ARM64):
+#   docker build -f docker/Dockerfile.qwen4 -t lex4:qwen4-spark .
+#
+# Serve Qwen4-35B-A3B `.lex4` (with native Qwen4 MTP & 100% resident MoE, zero paging):
+#   docker run --rm -it --gpus all --ipc=host --shm-size=32g -p 8000:8000 \
+#     -v /path/to/model:/model \
+#     -e LEX4_ENABLED=1 \
+#     lex4:qwen4-spark \
+#     --model /model --served-model-name Qwen4-35B-A3B \
+#     --trust-remote-code --enable-prefix-caching --tensor-parallel-size 1 \
+#     --kv-cache-dtype fp8 --attention-config.indexer_kv_dtype fp8 \
+#     --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 \
+#     --speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
+
+ARG BASE_IMAGE=vllm/vllm-openai:qwen4-arm64-cu132
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="Lex4 Blackwell MoE Engine (Qwen4)" \
+      org.opencontainers.image.description="Apache-2.0 .lex4 Trellis-L14 MoE engine + SM121a PTX kernels on official vLLM Qwen4 ARM64" \
+      org.opencontainers.image.url="https://lex4.dev" \
+      org.opencontainers.image.source="https://github.com/lex4-dev/lex4" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ARG LEX4_CUDA_ARCH=sm_121a
+ENV LEX4_CUDA_ARCH=${LEX4_CUDA_ARCH} \
+    TORCH_CUDA_ARCH_LIST="12.1a" \
+    LEX4_EXT_CACHE=/opt/lex4/ext_cache \
+    TORCH_EXTENSIONS_DIR=/opt/lex4/ext_cache \
+    CPATH="/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include:/usr/local/cuda/include" \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /opt/lex4/src
+COPY pyproject.toml LICENSE NOTICE README.md ./
+COPY lex4 ./lex4
+COPY scripts ./scripts
+COPY benchmarks ./benchmarks
+
+# Install lex4 without disturbing vLLM/PyTorch/Transformers, and ensure ninja is present for nvcc JIT
+RUN pip install --no-cache-dir --no-deps --no-build-isolation . && \
+    python3 -c "import ninja" 2>/dev/null || pip install --no-cache-dir ninja && \
+    mkdir -p /opt/lex4/ext_cache
+
+# Pre-compile SM121a Blackwell MMA & Trellis-L14 Viterbi CUDA extensions at image build time
+RUN python3 -c "\
+import os; \
+os.environ['LEX4_CUDA_ARCH'] = os.environ.get('LEX4_CUDA_ARCH', 'sm_121a'); \
+os.environ['LEX4_EXT_CACHE'] = '/opt/lex4/ext_cache'; \
+from lex4.engine.blackwell_mma import get_blackwell_mma_ext; \
+from lex4.engine.codebooks import get_viterbi_l14_ext; \
+get_blackwell_mma_ext(); \
+get_viterbi_l14_ext(); \
+print('[lex4-qwen4-build] pre-compiled SM121a CUDA extensions into /opt/lex4/ext_cache')"

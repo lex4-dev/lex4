@@ -36,9 +36,11 @@ from .blackwell_mma import (
     get_blackwell_mma_ext,
     v4_mma_grouped_moe,
     v42_trellis_mma_grouped_moe,
+    v44_trellis_v3_bf16_mma_grouped_moe,
+    v44_trellis_v3_fp8_mma_grouped_moe,
 )
 from .codebooks import make_hadamard_128
-from .format import V4LayerFile, align_up, deserialize_matrix_payload
+from .format import V4LayerFile, align_up, codec_num_tiers, deserialize_matrix_payload, is_trellis_codec
 from .kernels import (
     codebook_u8_to_packed,
     rht128_quant_fp8_per_row,
@@ -76,24 +78,26 @@ class LexiconV4Workspace:
         self.device = device
         self.max_tokens = 0
         self.cap = 0
+        self._retired_bufs: list[torch.Tensor] = []
 
-        # Small static decode buffers (always fixed addresses for CUDA graphs, ~1.3 MiB shared across all layers!)
-        dec_m = max(4 * self.top_k, 256)
+        # Small static decode buffers (always fixed addresses for CUDA graphs, ~2.5 MiB shared across all layers!)
+        dec_m = max(4 * self.top_k, 512)
         self.dec_fc1_f32 = torch.empty((4 * self.top_k, self.fc1_n), dtype=torch.float32, device=device)
         self.dec_fc1_bf16 = torch.empty((4 * self.top_k, self.fc1_n), dtype=torch.bfloat16, device=device)
-        self.dec_xr_bf16 = torch.empty((16, self.H), dtype=torch.bfloat16, device=device)
+        self.dec_xr_bf16 = torch.empty((64, self.H), dtype=torch.bfloat16, device=device)
         self.dec_mid_bf16 = torch.empty((dec_m, self.I), dtype=torch.bfloat16, device=device)
-        self.dec_out_f32 = torch.empty((16, self.H), dtype=torch.float32, device=device)
-        self.dec_u_tier_fc1 = torch.empty((256,), dtype=torch.int32, device=device)
-        self.dec_u_loc_fc1 = torch.empty((256,), dtype=torch.int32, device=device)
-        self.dec_u_tier_fc2 = torch.empty((256,), dtype=torch.int32, device=device)
-        self.dec_u_loc_fc2 = torch.empty((256,), dtype=torch.int32, device=device)
-        self.dec_u_m0 = torch.empty((256,), dtype=torch.int32, device=device)
-        self.dec_u_mlen = torch.empty((256,), dtype=torch.int32, device=device)
+        self.dec_out_f32 = torch.empty((64, self.H), dtype=torch.float32, device=device)
+        self.dec_u_tier_fc1 = torch.empty((512,), dtype=torch.int32, device=device)
+        self.dec_u_loc_fc1 = torch.empty((512,), dtype=torch.int32, device=device)
+        self.dec_u_tier_fc2 = torch.empty((512,), dtype=torch.int32, device=device)
+        self.dec_u_loc_fc2 = torch.empty((512,), dtype=torch.int32, device=device)
+        self.dec_u_m0 = torch.empty((512,), dtype=torch.int32, device=device)
+        self.dec_u_mlen = torch.empty((512,), dtype=torch.int32, device=device)
         self.dec_n_tasks = torch.empty((1,), dtype=torch.int32, device=device)
         self.dummy_i32 = torch.empty((1,), dtype=torch.int32, device=device)
         self.n_hit_out = torch.empty((1,), dtype=torch.int32, device=device)
         self.empty_miss = torch.empty((0,), dtype=torch.uint8, device=device)
+        self.empty_f32 = torch.empty((0,), dtype=torch.float32, device=device)
         self.renorm_only_flags = torch.zeros((num_experts,), dtype=torch.uint8, device=device)
 
         self.ensure_capacity(init_max_tokens)
@@ -101,6 +105,19 @@ class LexiconV4Workspace:
     def ensure_capacity(self, tokens: int) -> None:
         if tokens <= self.max_tokens:
             return
+        # Retain any previously allocated workspace buffers so CUDA graphs captured before growth
+        # can never dereference freed addresses (use-after-free / CUDA_ERROR_ILLEGAL_ADDRESS).
+        if self.max_tokens > 0:
+            for attr in (
+                "sorted_tok_i32", "sorted_tok_i64", "sorted_w", "inv_pos",
+                "fc1_te", "fc1_tm0", "fc1_tml", "fc1_ntasks",
+                "fc2_te", "fc2_tm0", "fc2_tml", "fc2_ntasks",
+                "_fc_buf", "x_fp8", "x_sc", "m_fp8", "m_sc",
+                "x_rht_bf16", "mid_rht_bf16", "out_f32",
+            ):
+                old = getattr(self, attr, None)
+                if old is not None:
+                    self._retired_bufs.append(old)
         T_cap = max(int(tokens), self.max_tokens * 2, 256)
         M_cap = T_cap * self.top_k
         # Worst-case task count per bucket: E + ceil(M_cap / 16)
@@ -111,14 +128,16 @@ class LexiconV4Workspace:
         self.sorted_tok_i32 = torch.empty((M_cap,), dtype=torch.int32, device=dev)
         self.sorted_tok_i64 = torch.empty((M_cap,), dtype=torch.int64, device=dev)
         self.sorted_w = torch.empty((M_cap,), dtype=torch.float32, device=dev)
-        self.fc1_te = torch.empty((10, cap), dtype=torch.int32, device=dev)
-        self.fc1_tm0 = torch.empty((10, cap), dtype=torch.int32, device=dev)
-        self.fc1_tml = torch.empty((10, cap), dtype=torch.int32, device=dev)
-        self.fc1_ntasks = torch.empty((10,), dtype=torch.int32, device=dev)
-        self.fc2_te = torch.empty((10, cap), dtype=torch.int32, device=dev)
-        self.fc2_tm0 = torch.empty((10, cap), dtype=torch.int32, device=dev)
-        self.fc2_tml = torch.empty((10, cap), dtype=torch.int32, device=dev)
-        self.fc2_ntasks = torch.empty((10,), dtype=torch.int32, device=dev)
+        self.inv_pos = torch.empty((M_cap,), dtype=torch.int32, device=dev)
+        # 14 buckets covers both 5-tier (v1/v2) and 7-tier (v3) x {small, large}
+        self.fc1_te = torch.empty((14, cap), dtype=torch.int32, device=dev)
+        self.fc1_tm0 = torch.empty((14, cap), dtype=torch.int32, device=dev)
+        self.fc1_tml = torch.empty((14, cap), dtype=torch.int32, device=dev)
+        self.fc1_ntasks = torch.empty((14,), dtype=torch.int32, device=dev)
+        self.fc2_te = torch.empty((14, cap), dtype=torch.int32, device=dev)
+        self.fc2_tm0 = torch.empty((14, cap), dtype=torch.int32, device=dev)
+        self.fc2_tml = torch.empty((14, cap), dtype=torch.int32, device=dev)
+        self.fc2_ntasks = torch.empty((14,), dtype=torch.int32, device=dev)
         # Shared contiguous FC1/FC2 scratch (fc1_out is dead before fc2 launches -> halves MoE workspace!)
         fc_stride = max(self.fc1_n, self.H)
         self._fc_buf = torch.empty((M_cap * fc_stride,), dtype=torch.bfloat16, device=dev)
@@ -128,6 +147,8 @@ class LexiconV4Workspace:
         self.x_sc = torch.empty((T_cap,), dtype=torch.float32, device=dev)
         self.m_fp8 = torch.empty((M_cap, self.I), dtype=torch.float8_e4m3fn, device=dev)
         self.m_sc = torch.empty((M_cap,), dtype=torch.float32, device=dev)
+        self.x_rht_bf16 = torch.empty((T_cap, self.H), dtype=torch.bfloat16, device=dev)
+        self.mid_rht_bf16 = torch.empty((M_cap, self.I), dtype=torch.bfloat16, device=dev)
         self.out_f32 = torch.empty((T_cap, self.H), dtype=torch.float32, device=dev)
 
 
@@ -225,7 +246,7 @@ def _alloc_tier_pool(
     if cnt == 0:
         return dummy, dummy, dummy, dummy.to(torch.float16)
     w_sc = torch.empty((cnt, N_out), dtype=torch.float16, device=device)
-    if codec == "trellis_l14":
+    if is_trellis_codec(codec):
         K128 = K_in // 128
         W64 = 4 + int(tier)
         p0 = torch.empty((cnt, K128, W64, N_out), dtype=torch.int64, device=device)
@@ -255,7 +276,7 @@ def _alloc_tier_pool(
 
 def _slice_fc1_tp(arr: np.ndarray, I_full: int, i0: int, i1: int, gated: bool, codec: str = "symvq") -> np.ndarray:
     """Slice FC1 plane or scale along intermediate axis for TP sharding."""
-    if codec == "trellis_l14" and arr.ndim == 3:
+    if is_trellis_codec(codec) and arr.ndim == 3:
         # [K128, W64, 2*I] -> slice axis 2
         if not gated:
             return np.ascontiguousarray(arr[:, :, i0:i1])
@@ -271,7 +292,7 @@ def _slice_fc2_tp(arr: np.ndarray, i0: int, i1: int, codec: str = "symvq") -> np
     """Slice FC2 plane along K=I axis for TP sharding (scales [H] stay intact!)."""
     if arr.ndim == 1:
         return np.ascontiguousarray(arr)
-    if codec == "trellis_l14":
+    if is_trellis_codec(codec):
         return np.ascontiguousarray(arr[i0 // 128:i1 // 128])
     return np.ascontiguousarray(arr[i0 // 64:i1 // 64])
 
@@ -294,7 +315,7 @@ def _pin_view_matrix_planes(
         cur += align_up(nbytes, 16)
         return t
 
-    if codec == "trellis_l14":
+    if is_trellis_codec(codec):
         K128 = K // 128
         W64 = 4 + int(tier)
         p0 = _take((K128, W64, N), torch.int64)
@@ -359,6 +380,7 @@ class LexiconV4MoELayer:
         device: torch.device,
         codec: str = "symvq",
         g_lut_u8: torch.Tensor | None = None,
+        g_lut_bf16_u16: torch.Tensor | None = None,
         g_lut_f32: torch.Tensor | None = None,
         g_scale: float = 1.0,
         pager=None,
@@ -373,7 +395,9 @@ class LexiconV4MoELayer:
         self.swiglu_limit = float(swiglu_limit) if swiglu_limit is not None else 0.0
         self.device = device
         self.codec = str(codec)
+        self.n_tiers = codec_num_tiers(self.codec)
         self.g_lut_u8 = g_lut_u8
+        self.g_lut_bf16_u16 = g_lut_bf16_u16
         self.g_lut_f32 = g_lut_f32
         self.g_scale = float(g_scale)
         self.H128 = _shared_h128(str(device))
@@ -399,7 +423,13 @@ class LexiconV4MoELayer:
         self._router_rerouted = False
         if self.pager is not None:
             self.pager.attach_layer(self)
-        self.max_prefill_chunk = int(os.environ.get("LEXICON_V4_PREFILL_CHUNK", "512"))
+        default_chunk = "2048" if (self.pager is None and self.codec == "trellis_l14_v3") else "512"
+        self.max_prefill_chunk = int(
+            os.environ.get("LEX4_PREFILL_CHUNK")
+            or os.environ.get("LEXICON_V4_PREFILL_CHUNK")
+            or default_chunk
+        )
+        self.v3_prefill_fp8 = (os.environ.get("LEX4_V3_PREFILL_FP8", "0") == "1")
         # Pre-warm CUDA extension once on layer creation (safe outside CUDA graphs!)
         self.ext = get_blackwell_mma_ext()
 
@@ -441,16 +471,26 @@ class LexiconV4MoELayer:
             cb_mma: list[torch.Tensor] = []
             cb_scales: list[float] = []
             g_lut_u8 = None
+            g_lut_bf16_u16 = None
             g_lut_f32 = None
             g_scale = 1.0
-            if codec == "trellis_l14":
+            n_tiers = codec_num_tiers(codec)
+            if codec == "trellis_l14_v3":
+                g_u16_np, _ = lf.read_codebook(0)
+                g_lut_bf16_u16 = torch.from_numpy(g_u16_np).to(device=device, dtype=torch.uint16).contiguous()
+                g_lut_f32 = g_lut_bf16_u16.view(torch.bfloat16).to(torch.float32).contiguous()
+                g_max = float(g_lut_f32.abs().max().item())
+                g_scale = max(g_max / 448.0, 1e-12)
+                g_lut_u8 = (g_lut_f32 / g_scale).to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
+                cb_scales = [1.0] * n_tiers
+            elif codec == "trellis_l14":
                 g_u8_np, g_sc = lf.read_codebook(0)
                 g_scale = float(g_sc)
                 g_lut_u8 = torch.from_numpy(g_u8_np).to(device=device, dtype=torch.uint8).contiguous()
                 g_lut_f32 = (g_lut_u8.view(torch.float8_e4m3fn).to(torch.float32) * g_scale).contiguous()
-                cb_scales = [g_scale] * 5
+                cb_scales = [g_scale] * n_tiers
             else:
-                for tid in range(5):
+                for tid in range(n_tiers):
                     cb_u8_np, cb_sc = lf.read_codebook(tid)
                     cb_u8 = torch.from_numpy(cb_u8_np).to(device=device, dtype=torch.uint8)
                     if tid == 0:
@@ -508,8 +548,8 @@ class LexiconV4MoELayer:
                     device=device,
                 )
             else:
-                counts_fc1 = [0] * 5
-                counts_fc2 = [0] * 5
+                counts_fc1 = [0] * n_tiers
+                counts_fc2 = [0] * n_tiers
                 el1, el2 = [], []
                 for t1, t2 in zip(et1, et2):
                     el1.append(counts_fc1[t1]); counts_fc1[t1] += 1
@@ -518,7 +558,7 @@ class LexiconV4MoELayer:
             dummy = torch.zeros((1,), dtype=torch.int32, device=device)
             fc1_p0, fc1_p1, fc1_p2, fc1_sc = [], [], [], []
             fc2_p0, fc2_p1, fc2_p2, fc2_sc = [], [], [], []
-            for tid in range(5):
+            for tid in range(n_tiers):
                 a0, a1, a2, asc = _alloc_tier_pool(counts_fc1[tid], H, fc1_n_loc, tid, device, dummy, codec=codec)
                 b0, b1, b2, bsc = _alloc_tier_pool(counts_fc2[tid], I_loc, H, tid, device, dummy, codec=codec)
                 fc1_p0.append(a0); fc1_p1.append(a1); fc1_p2.append(a2); fc1_sc.append(asc)
@@ -680,6 +720,7 @@ class LexiconV4MoELayer:
                 device=device,
                 codec=codec,
                 g_lut_u8=g_lut_u8,
+                g_lut_bf16_u16=g_lut_bf16_u16,
                 g_lut_f32=g_lut_f32,
                 g_scale=g_scale,
                 pager=layer_pager,
@@ -797,7 +838,9 @@ class LexiconV4MoELayer:
         if w_flat.dtype != torch.float32 or not w_flat.is_contiguous():
             w_flat = w_flat.to(torch.float32).contiguous()
 
-        is_trellis = (self.codec == "trellis_l14")
+        is_trellis_v2 = (self.codec == "trellis_l14")
+        is_trellis_v3 = (self.codec == "trellis_l14_v3")
+        is_trellis = is_trellis_v2 or is_trellis_v3
         # In wave_accum_f32 / exact mode, disable miss renorm & miss flag writes (all experts are resident!).
         # In adaptive prefill mode (renorm_no_signal=True), keep exact w_all/w_hit renorm via ws.renorm_only_flags
         # without flooding pager.miss_flags with 1-token dust!
@@ -818,13 +861,13 @@ class LexiconV4MoELayer:
         else:
             miss_arg = self.pager.miss_flags
 
-        # Path A-Trellis (v4.3.4): T <= 16 — Zero-Spill Unique-Expert Batched Trellis Decode (95-97.5% DRAM roof!)
-        # Eliminates duplicate DRAM reads at T=2..4 AND eliminates FP8 quant + 6-10 per-tier MMA launches at T=5..16!
+        # Path A-Trellis (v4.3.4 / v4.4): T <= 64 (M_tot <= 512, matching MAX_T=64 in v43_pack_decode_groups)
+        # Zero-Spill Unique-Expert Batched Trellis Decode (95-97.5% DRAM roof, covers C4/C8 up to d=7!)
         if (
             is_trellis
             and self.gated
-            and T <= 16
-            and M_tot <= 256
+            and T <= 64
+            and M_tot <= 512
             and self.E <= 2048
             and (H % 128 == 0)
             and (self.I % 128 == 0)
@@ -847,14 +890,26 @@ class LexiconV4MoELayer:
             out_f32 = ws.dec_out_f32[:T]
             # Fused warp-register FWHT-128 + 48-SM parallel out_f32 zeroing (~3.4 us!)
             self.ext.v43_rht128_bf16_zero(hidden_states, self.s_in, xr, out_f32)
-            # T=2..4: sk1=1 hits 98.0% DRAM roof with zero split-K write doubling & higher precision;
-            # T=1 (8 experts) and T=5..16: sk1=2 hits 99.4% DRAM roof (232.6 GB/s on GB10)!
-            sk1 = 1 if (2 <= T <= 4) else (2 if (H >> 7) >= 2 else 1)
-            sk2 = 2 if (self.I >> 7) >= 2 else 1
-            u_max = min(M_tot, self.E)
+            if is_trellis_v3:
+                # Micro-profiled GB10 optimum for Trellis v3:
+                #   T=1 & T=5..12: (2,2); T=2..4: (1,2) zero split-K write doubling; T>=16 (C4/C8): (1,1).
+                sk1 = 1 if (2 <= T <= 4) else (2 if (T <= 12 and (H >> 7) >= 2) else 1)
+                sk2 = 2 if (T <= 12 and (self.I >> 7) >= 2) else 1
+            else:
+                # T=2..4: sk1=1 hits 98.0% DRAM roof with zero split-K write doubling & higher precision;
+                # T=1 (8 experts) and T=5..16: sk1=2 hits 99.4% DRAM roof (232.6 GB/s on GB10)!
+                sk1 = 1 if (2 <= T <= 4) else (2 if (H >> 7) >= 2 else 1)
+                sk2 = 2 if (self.I >> 7) >= 2 else 1
+            # An expert with c > 8 tokens splits into ceil(c/8) tasks -> upper bound is min(M_tot, E + M_tot // 8)
+            u_max = min(M_tot, self.E + (M_tot // 8))
             # Zero-copy reuse of ws._fc_buf for zero-atomic split-K2 FC1 partials [2, M_tot, fc1_n]
             fc1_parts = ws._fc_buf[:2 * M_tot * self.fc1_n].view(2, M_tot, self.fc1_n)
-            self.ext.v43_trellis_unique_decode_gemm(
+            dec_gemm = (
+                self.ext.v44_trellis_v3_unique_decode_gemm
+                if is_trellis_v3
+                else self.ext.v43_trellis_unique_decode_gemm
+            )
+            dec_gemm(
                 xr, self.fc1_p0, self.fc1_sc, self.g_lut_f32,
                 ws.dec_u_tier_fc1, ws.dec_u_loc_fc1, ws.dec_u_m0, ws.dec_u_mlen,
                 ws.dec_n_tasks, st_i32, sw, fc1_parts if sk1 == 2 else fc1_parts[0],
@@ -864,7 +919,7 @@ class LexiconV4MoELayer:
             self.ext.v43_swiglu_rht128_bf16_sk(
                 fc1_parts[0], fc1_parts[1], self.s_mid, ws.n_hit_out, mid_r, self.swiglu_limit, sk1 == 2,
             )
-            self.ext.v43_trellis_unique_decode_gemm(
+            dec_gemm(
                 mid_r, self.fc2_p0, self.fc2_sc, self.g_lut_f32,
                 ws.dec_u_tier_fc2, ws.dec_u_loc_fc2, ws.dec_u_m0, ws.dec_u_mlen,
                 ws.dec_n_tasks, st_i32, sw, out_f32,
@@ -876,8 +931,8 @@ class LexiconV4MoELayer:
                 output.copy_(out_f32)
             return output
 
-        # Path A (SymVQ v1 / fallback): T <= 4 — 1-launch ALL-5-tiers Unified Decode GEMV!
-        if T <= 4 and self.gated and wave_accum_f32 is None:
+        # Path A (SymVQ v1 / v2 fallback): T <= 4 — 1-launch ALL-5-tiers Unified Decode GEMV!
+        if (not is_trellis_v3) and T <= 4 and self.gated and wave_accum_f32 is None:
             xr = ws.dec_xr_bf16[:T]
             out_f32 = ws.dec_out_f32[:T]
             self.ext.v43_rht128_bf16_zero(hidden_states, self.s_in, xr, out_f32)
@@ -934,16 +989,109 @@ class LexiconV4MoELayer:
         st_i32 = ws.sorted_tok_i32[:M_tot]
         st_i64 = ws.sorted_tok_i64[:M_tot]
         sw = ws.sorted_w[:M_tot]
-        self.ext.v4_build_tier_tasks(
-            ids_flat, w_flat,
-            self.e_to_tier_fc1, self.e_to_loc_fc1,
-            self.e_to_tier_fc2, self.e_to_loc_fc2,
-            miss_arg, ws.n_hit_out,
-            st_i32, st_i64, sw,
-            ws.fc1_te, ws.fc1_tm0, ws.fc1_tml, ws.fc1_ntasks,
-            ws.fc2_te, ws.fc2_tm0, ws.fc2_tml, ws.fc2_ntasks,
-            self.E, K_top, bm_s, bm_l, thr,
+        inv_pos = ws.inv_pos[:M_tot]
+        use_gather_reduce = (
+            wave_accum_f32 is None
+            and (H & 7) == 0
+            and K_top <= 32
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and hasattr(self.ext, "v44_build_tier_tasks_inv")
         )
+        if use_gather_reduce:
+            self.ext.v44_build_tier_tasks_inv(
+                ids_flat, w_flat,
+                self.e_to_tier_fc1, self.e_to_loc_fc1,
+                self.e_to_tier_fc2, self.e_to_loc_fc2,
+                miss_arg, ws.n_hit_out,
+                st_i32, st_i64, sw,
+                ws.fc1_te, ws.fc1_tm0, ws.fc1_tml, ws.fc1_ntasks,
+                ws.fc2_te, ws.fc2_tm0, ws.fc2_tml, ws.fc2_ntasks,
+                inv_pos,
+                self.E, K_top, bm_s, bm_l, thr,
+            )
+        else:
+            self.ext.v4_build_tier_tasks(
+                ids_flat, w_flat,
+                self.e_to_tier_fc1, self.e_to_loc_fc1,
+                self.e_to_tier_fc2, self.e_to_loc_fc2,
+                miss_arg, ws.n_hit_out,
+                st_i32, st_i64, sw,
+                ws.fc1_te, ws.fc1_tm0, ws.fc1_tml, ws.fc1_ntasks,
+                ws.fc2_te, ws.fc2_tm0, ws.fc2_tml, ws.fc2_ntasks,
+                self.E, K_top, bm_s, bm_l, thr,
+            )
+
+        # Path B-v3 (Lex4 v3): Full BF16 x BF16 Blackwell PTX mma.m16n8k16 across all 7 tiers (2.0..5.0 bpw)!
+        # Set LEX4_V3_PREFILL_FP8=1 to use 200-TFLOPS 7-tier FP8 mma.m16n8k32 for prefill (decode stays exact FP32 LUT).
+        if is_trellis_v3 and not self.v3_prefill_fp8:
+            hs_bf16 = hidden_states if hidden_states.dtype == torch.bfloat16 else hidden_states.to(torch.bfloat16)
+            x_rht = ws.x_rht_bf16[:T]
+            out_f32 = ws.out_f32[:T]
+            zero_dst = ws.empty_f32 if (wave_accum_f32 is not None or use_gather_reduce) else out_f32
+            self.ext.v43_rht128_bf16_zero(hs_bf16, self.s_in, x_rht, zero_dst)
+            fc1_out = ws.fc1_out[:M_tot]
+            for tid in range(7):
+                cnt = self.counts_fc1[tid]
+                if cnt == 0:
+                    continue
+                gx_s = min(M_tot, cnt) if bm_l != bm_s else min(M_tot, cnt + (M_tot + bm_s - 1) // bm_s)
+                v44_trellis_v3_bf16_mma_grouped_moe(
+                    x_rht, self.fc1_p0[tid], self.fc1_sc[tid], self.g_lut_bf16_u16,
+                    ws.fc1_te[2 * tid], ws.fc1_tm0[2 * tid], ws.fc1_tml[2 * tid],
+                    st_i32, sw, fc1_out, tier=tid, N=self.fc1_n, K=H, bm=bm_s,
+                    gather_a=True, scale_out=False, num_tasks=ws.fc1_ntasks[2 * tid:2 * tid + 1],
+                    max_grid_x=gx_s,
+                )
+                if bm_l != bm_s:
+                    gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + bm_l - 1) // bm_l, ws.cap)
+                    v44_trellis_v3_bf16_mma_grouped_moe(
+                        x_rht, self.fc1_p0[tid], self.fc1_sc[tid], self.g_lut_bf16_u16,
+                        ws.fc1_te[2 * tid + 1], ws.fc1_tm0[2 * tid + 1], ws.fc1_tml[2 * tid + 1],
+                        st_i32, sw, fc1_out, tier=tid, N=self.fc1_n, K=H, bm=bm_l,
+                        gather_a=True, scale_out=False, num_tasks=ws.fc1_ntasks[2 * tid + 1:2 * tid + 2],
+                        max_grid_x=gx_l,
+                    )
+
+            mid_rht = ws.mid_rht_bf16[:M_tot]
+            if self.gated:
+                self.ext.v43_swiglu_rht128_bf16_sk(
+                    fc1_out, fc1_out, self.s_mid, ws.n_hit_out, mid_rht, self.swiglu_limit, False,
+                )
+            else:
+                self.ext.v43_rht128_bf16_zero(F.silu(fc1_out), self.s_mid, mid_rht, ws.empty_f32)
+
+            fc2_out = ws.fc2_out[:M_tot]
+            for tid in range(7):
+                cnt = self.counts_fc2[tid]
+                if cnt == 0:
+                    continue
+                gx_s = min(M_tot, cnt) if bm_l != bm_s else min(M_tot, cnt + (M_tot + bm_s - 1) // bm_s)
+                v44_trellis_v3_bf16_mma_grouped_moe(
+                    mid_rht, self.fc2_p0[tid], self.fc2_sc[tid], self.g_lut_bf16_u16,
+                    ws.fc2_te[2 * tid], ws.fc2_tm0[2 * tid], ws.fc2_tml[2 * tid],
+                    st_i32, sw, fc2_out, tier=tid, N=H, K=self.I, bm=bm_s,
+                    gather_a=False, scale_out=True, num_tasks=ws.fc2_ntasks[2 * tid:2 * tid + 1],
+                    max_grid_x=gx_s,
+                )
+                if bm_l != bm_s:
+                    gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + bm_l - 1) // bm_l, ws.cap)
+                    v44_trellis_v3_bf16_mma_grouped_moe(
+                        mid_rht, self.fc2_p0[tid], self.fc2_sc[tid], self.g_lut_bf16_u16,
+                        ws.fc2_te[2 * tid + 1], ws.fc2_tm0[2 * tid + 1], ws.fc2_tml[2 * tid + 1],
+                        st_i32, sw, fc2_out, tier=tid, N=H, K=self.I, bm=bm_l,
+                        gather_a=False, scale_out=True, num_tasks=ws.fc2_ntasks[2 * tid + 1:2 * tid + 2],
+                        max_grid_x=gx_l,
+                    )
+
+            if wave_accum_f32 is not None:
+                self.ext.v4_scatter_add_masked_f32(fc2_out, st_i32, ws.n_hit_out, wave_accum_f32)
+            elif use_gather_reduce:
+                self.ext.v44_gather_reduce_bf16(fc2_out, inv_pos, output, K_top)
+            else:
+                self.ext.v4_scatter_add_masked_f32(fc2_out, st_i32, ws.n_hit_out, out_f32)
+                output.copy_(out_f32)
+            return output
 
         x_fp8, x_sc = ws.x_fp8[:T], ws.x_sc[:T]
         if H <= 8192 and (H % 128 == 0) and hidden_states.dtype == torch.bfloat16:
@@ -953,13 +1101,15 @@ class LexiconV4MoELayer:
                 hidden_states, self.H128, self.s_in, out_fp8=x_fp8, out_sc=x_sc
             )
         fc1_out = ws.fc1_out[:M_tot]
-        for tid in range(5):
+        n_fp8_tiers = 7 if is_trellis_v3 else 5
+        trellis_fp8_fn = v44_trellis_v3_fp8_mma_grouped_moe if is_trellis_v3 else v42_trellis_mma_grouped_moe
+        for tid in range(n_fp8_tiers):
             cnt = self.counts_fc1[tid]
             if cnt == 0:
                 continue
             gx_s = min(M_tot, cnt) if bm_l != bm_s else min(M_tot, cnt + (M_tot + bm_s - 1) // bm_s)
             if is_trellis:
-                v42_trellis_mma_grouped_moe(
+                trellis_fp8_fn(
                     x_fp8, x_sc, self.fc1_p0[tid], self.fc1_sc[tid], self.g_lut_u8,
                     ws.fc1_te[2 * tid], ws.fc1_tm0[2 * tid], ws.fc1_tml[2 * tid],
                     st_i32, sw, fc1_out, tier=tid, N=self.fc1_n, K=H, bm=bm_s,
@@ -968,7 +1118,7 @@ class LexiconV4MoELayer:
                 )
                 if bm_l != bm_s:
                     gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + bm_l - 1) // bm_l, ws.cap)
-                    v42_trellis_mma_grouped_moe(
+                    trellis_fp8_fn(
                         x_fp8, x_sc, self.fc1_p0[tid], self.fc1_sc[tid], self.g_lut_u8,
                         ws.fc1_te[2 * tid + 1], ws.fc1_tm0[2 * tid + 1], ws.fc1_tml[2 * tid + 1],
                         st_i32, sw, fc1_out, tier=tid, N=self.fc1_n, K=H, bm=bm_l,
@@ -1003,13 +1153,13 @@ class LexiconV4MoELayer:
                 out_fp8=m_fp8, out_sc=m_sc,
             )
         fc2_out = ws.fc2_out[:M_tot]
-        for tid in range(5):
+        for tid in range(n_fp8_tiers):
             cnt = self.counts_fc2[tid]
             if cnt == 0:
                 continue
             gx_s = min(M_tot, cnt) if bm_l != bm_s else min(M_tot, cnt + (M_tot + bm_s - 1) // bm_s)
             if is_trellis:
-                v42_trellis_mma_grouped_moe(
+                trellis_fp8_fn(
                     m_fp8, m_sc, self.fc2_p0[tid], self.fc2_sc[tid], self.g_lut_u8,
                     ws.fc2_te[2 * tid], ws.fc2_tm0[2 * tid], ws.fc2_tml[2 * tid],
                     st_i32, sw, fc2_out, tier=tid, N=H, K=self.I, bm=bm_s,
@@ -1018,7 +1168,7 @@ class LexiconV4MoELayer:
                 )
                 if bm_l != bm_s:
                     gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + bm_l - 1) // bm_l, ws.cap)
-                    v42_trellis_mma_grouped_moe(
+                    trellis_fp8_fn(
                         m_fp8, m_sc, self.fc2_p0[tid], self.fc2_sc[tid], self.g_lut_u8,
                         ws.fc2_te[2 * tid + 1], ws.fc2_tm0[2 * tid + 1], ws.fc2_tml[2 * tid + 1],
                         st_i32, sw, fc2_out, tier=tid, N=H, K=self.I, bm=bm_l,
@@ -1046,14 +1196,15 @@ class LexiconV4MoELayer:
 
         if wave_accum_f32 is not None:
             self.ext.v4_scatter_add_masked_f32(fc2_out, st_i32, ws.n_hit_out, wave_accum_f32)
-        elif self.pager is not None:
+        elif use_gather_reduce:
+            self.ext.v44_gather_reduce_bf16(fc2_out, inv_pos, output, K_top)
+        else:
+            # Always use masked FP32 scatter-add (higher precision than BF16 index_add_ AND safe
+            # when vLLM warmup passes padded/sentinel topk_ids leaving n_hit < M_tot!).
             out_f32 = ws.out_f32[:T]
             out_f32.zero_()
             self.ext.v4_scatter_add_masked_f32(fc2_out, st_i32, ws.n_hit_out, out_f32)
             output.copy_(out_f32)
-        else:
-            output.zero_()
-            output.index_add_(0, st_i64, fc2_out)
         return output
 
 

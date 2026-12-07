@@ -30,14 +30,17 @@ from safetensors import safe_open
 
 from .codebooks import (
     TRELLIS_L14_GAUSS_MSE,
+    TRELLIS_V3_GAUSS_MSE,
     SymVQCodec,
     build_trellis_l14_lut,
+    build_trellis_v3_lut,
     ldlq_quantize_matrix,
     ldlq_quantize_trellis_l14,
+    ldlq_quantize_trellis_v3,
     make_hadamard_128,
     precompute_ldlq_L,
 )
-from .format import TIER_SPECS, serialize_matrix_payload, write_v4_layer
+from .format import TIER_SPECS, codec_num_tiers, serialize_matrix_payload, write_v4_layer
 from .kernels import (
     pack_sym2d_8,
     pack_sym4d_10,
@@ -153,8 +156,44 @@ def dequant_fp8_block128(w_fp8: torch.Tensor, scale_inv: torch.Tensor) -> torch.
     return (w * s).reshape(M, N).to(torch.bfloat16)
 
 
+def _is_mtp_key(key: str) -> bool:
+    """Return True for Multi-Token Prediction (MTP) draft layers (kept native BF16, never encoded)."""
+    return key.startswith("mtp.") or ".mtp." in key
+
+
+def _dequant_maybe_fp8(
+    t: torch.Tensor,
+    sf,
+    key: str,
+    keys: set[str],
+    device: torch.device,
+) -> torch.Tensor:
+    sc_key = key + "_scale_inv"
+    if sc_key in keys and t.dtype == torch.float8_e4m3fn:
+        sc = sf.get_tensor(sc_key)
+        if t.ndim == 2:
+            return dequant_fp8_block128(
+                t.to(device, non_blocking=True),
+                sc.to(device, non_blocking=True),
+            ).cpu()
+        if t.ndim == 3:
+            out = torch.empty(t.shape, dtype=torch.bfloat16)
+            for e in range(t.shape[0]):
+                out[e] = dequant_fp8_block128(
+                    t[e].to(device, non_blocking=True),
+                    sc[e].to(device, non_blocking=True),
+                ).cpu()
+            return out
+    return t.to(torch.bfloat16).contiguous()
+
+
 class UniversalMoESource:
-    """Model-agnostic safetensors shard index & layer weight loader (supports FP8 block-128 & BF16)."""
+    """Model-agnostic safetensors shard index & layer weight loader.
+
+    Supports both per-expert 2D checkpoints (GLM, DeepSeek, Qwen3-MoE, FP8 block-128)
+    and fused 3D expert tensors (`gate_up_proj [E, 2*I, H]`, `down_proj [E, H, I]`,
+    as used by Qwen4-35B-A3B and Llama-4), while strictly excluding `mtp.` draft layers.
+    """
 
     def __init__(self, source_dir: str | Path, spec: MoEModelSpec, non_moe_dir: str | Path | None = None):
         self.source_dir = Path(source_dir)
@@ -172,16 +211,19 @@ class UniversalMoESource:
             wm = json.loads(idx_file.read_text()).get("weight_map", {})
             by_l: dict[int, set[str]] = {L: set() for L in want}
             for k, fname in wm.items():
-                if ".layers." in k:
-                    parts = k.split(".")
-                    li = parts.index("layers")
-                    L = int(parts[li + 1])
-                    if L in want:
-                        if ".mlp.experts." in k:
-                            self.layer_prefix = ".".join(parts[:li + 1]) + "."
-                            by_l[L].add(str(self.source_dir / fname))
-                        elif k.endswith("e_score_correction_bias"):
-                            self.bias_map[L] = (str(self.source_dir / fname), k)
+                if _is_mtp_key(k) or ".layers." not in k:
+                    continue
+                parts = k.split(".")
+                li = parts.index("layers")
+                if li + 1 >= len(parts) or not parts[li + 1].isdigit():
+                    continue
+                L = int(parts[li + 1])
+                if L in want:
+                    if ".mlp.experts." in k:
+                        self.layer_prefix = ".".join(parts[:li + 1]) + "."
+                        by_l[L].add(str(self.source_dir / fname))
+                    elif k.endswith("e_score_correction_bias"):
+                        self.bias_map[L] = (str(self.source_dir / fname), k)
             for L, s in by_l.items():
                 self.layer_shards[L] = sorted(s)
         else:
@@ -189,10 +231,12 @@ class UniversalMoESource:
                 with safe_open(f, framework="pt", device="cpu") as sf:
                     hit = set()
                     for k in sf.keys():
-                        if ".layers." not in k:
+                        if _is_mtp_key(k) or ".layers." not in k:
                             continue
                         parts = k.split(".")
                         li = parts.index("layers")
+                        if li + 1 >= len(parts) or not parts[li + 1].isdigit():
+                            continue
                         L = int(parts[li + 1])
                         if L not in want:
                             continue
@@ -210,11 +254,15 @@ class UniversalMoESource:
             if nm_idx.exists():
                 wm = json.loads(nm_idx.read_text()).get("weight_map", {})
                 for k, fname in wm.items():
+                    if _is_mtp_key(k):
+                        continue
                     if k.endswith("e_score_correction_bias") and ".layers." in k:
                         parts = k.split(".")
-                        L = int(parts[parts.index("layers") + 1])
-                        if L in want and L not in self.bias_map:
-                            self.bias_map[L] = (str(self.non_moe_dir / fname), k)
+                        li = parts.index("layers")
+                        if li + 1 < len(parts) and parts[li + 1].isdigit():
+                            L = int(parts[li + 1])
+                            if L in want and L not in self.bias_map:
+                                self.bias_map[L] = (str(self.non_moe_dir / fname), k)
 
     def load_router_bias(self, layer: int) -> torch.Tensor | None:
         if layer not in self.bias_map:
@@ -231,29 +279,80 @@ class UniversalMoESource:
         gate_w = torch.empty((E, I, H), dtype=torch.bfloat16)
         up_w = torch.empty((E, I, H), dtype=torch.bfloat16)
         down_w = torch.empty((E, H, I), dtype=torch.bfloat16)
+        got_gate = np.zeros(E, dtype=bool)
+        got_up = np.zeros(E, dtype=bool)
+        got_down = np.zeros(E, dtype=bool)
+
         for f in self.layer_shards[layer]:
             with safe_open(f, framework="pt", device="cpu") as sf:
                 keys = set(sf.keys())
-                for k in keys:
-                    if not (k.startswith(pref) and k.endswith(".weight")):
+                for k in sorted(keys):
+                    if not k.startswith(pref) or k.endswith("_scale_inv"):
                         continue
-                    parts = k[len(pref):].split(".")
+                    rem = k[len(pref):]
+                    # 1) Fused 3D expert tensors (Qwen4-35B-A3B, Qwen3.5, Llama-4):
+                    #    `...mlp.experts.gate_up_proj[.weight]` and `...mlp.experts.down_proj[.weight]`
+                    if rem in ("gate_up_proj", "gate_up_proj.weight", "w13_weight"):
+                        w3 = _dequant_maybe_fp8(sf.get_tensor(k), sf, k, keys, device)
+                        if w3.shape == (E, 2 * I, H):
+                            pass
+                        elif w3.shape == (E, H, 2 * I) and H != 2 * I:
+                            w3 = w3.transpose(1, 2).contiguous()
+                        else:
+                            raise ValueError(
+                                f"Unexpected fused gate_up_proj shape {tuple(w3.shape)} for {k} "
+                                f"(expected {(E, 2 * I, H)} or {(E, H, 2 * I)})"
+                            )
+                        gate_w.copy_(w3[:, :I, :])
+                        up_w.copy_(w3[:, I:, :])
+                        got_gate[:] = True
+                        got_up[:] = True
+                        continue
+                    if rem in ("down_proj", "down_proj.weight", "w2_weight"):
+                        w3 = _dequant_maybe_fp8(sf.get_tensor(k), sf, k, keys, device)
+                        if w3.shape == (E, H, I):
+                            pass
+                        elif w3.shape == (E, I, H) and H != I:
+                            w3 = w3.transpose(1, 2).contiguous()
+                        else:
+                            raise ValueError(
+                                f"Unexpected fused down_proj shape {tuple(w3.shape)} for {k} "
+                                f"(expected {(E, H, I)} or {(E, I, H)})"
+                            )
+                        down_w.copy_(w3)
+                        got_down[:] = True
+                        continue
+
+                    # 2) Per-expert 2D tensors (`experts.{e}.{gate_proj|up_proj|down_proj|gate_up_proj}.weight`)
+                    if not k.endswith(".weight"):
+                        continue
+                    parts = rem.split(".")
+                    if len(parts) < 2 or not parts[0].isdigit():
+                        continue
                     e, proj = int(parts[0]), parts[1]
-                    t = sf.get_tensor(k)
-                    sc_key = k + "_scale_inv"
-                    if sc_key in keys and t.dtype == torch.float8_e4m3fn:
-                        w = dequant_fp8_block128(
-                            t.to(device, non_blocking=True),
-                            sf.get_tensor(sc_key).to(device, non_blocking=True),
-                        ).cpu()
-                    else:
-                        w = t.to(torch.bfloat16).contiguous()
-                    if proj in ("gate_proj", "w1"):
+                    w = _dequant_maybe_fp8(sf.get_tensor(k), sf, k, keys, device)
+                    if proj == "gate_up_proj":
+                        if w.shape == (H, 2 * I) and H != 2 * I:
+                            w = w.t().contiguous()
+                        gate_w[e] = w[:I]
+                        up_w[e] = w[I:]
+                        got_gate[e] = True
+                        got_up[e] = True
+                    elif proj in ("gate_proj", "w1"):
                         gate_w[e] = w
+                        got_gate[e] = True
                     elif proj in ("up_proj", "w3"):
                         up_w[e] = w
+                        got_up[e] = True
                     elif proj in ("down_proj", "w2"):
                         down_w[e] = w
+                        got_down[e] = True
+
+        if not (got_gate.all() and got_up.all() and got_down.all()):
+            raise RuntimeError(
+                f"Incomplete MoE layer {layer} load from {self.layer_shards[layer]} (prefix={pref!r}): "
+                f"gate={int(got_gate.sum())}/{E}, up={int(got_up.sum())}/{E}, down={int(got_down.sum())}/{E}"
+            )
         return gate_w, up_w, down_w
 
 
@@ -516,6 +615,114 @@ def compute_expert_hessians_multidomain(
 
 
 @torch.no_grad()
+def compute_shifted_down_target_and_hessian(
+    dom_batches: list[tuple[torch.Tensor, np.ndarray, np.ndarray, np.ndarray]],
+    e: int,
+    wg: torch.Tensor,
+    wu: torch.Tensor,
+    wg_q: torch.Tensor,
+    wu_q: torch.Tensor,
+    Wd_r: torch.Tensor,
+    H128: torch.Tensor,
+    s_mid: torch.Tensor,
+    swiglu_limit: float | None,
+    device: torch.device,
+    *,
+    base_damp: float = 0.30,
+    cold_damp: float = 0.50,
+    bos_clip_mult: float = 3.0,
+    min_shift_tokens: int = 64,
+    max_rel_shift: float = 0.15,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    """Quantized-activation `down_proj` shift target & BOS-safe Hessian.
+
+    Minimizes `sum_t ||W * rht(mid_q(t)) - Wd_r * rht(mid_c(t))||^2 + lam * ||W - Wd_r||_F^2`,
+    absorbing linear gain/rotation error from quantized `gate_up` into `Wd_target` BEFORE
+    quantizing `down_proj`, while computing `He_mid_q` on the true quantized SwiGLU activations.
+    Falls back cleanly to `(Wd_r, I)` for cold experts (`n_e < 32`) and enforces a trust-region
+    cap (`max_rel_shift`) so ill-conditioned experts never destabilize OOD.
+    """
+    I = wg.shape[0]
+    He_qq = torch.zeros((I, I), dtype=torch.float32, device=device)
+    He_qc = torch.zeros((I, I), dtype=torch.float32, device=device)
+    n_e = 0
+    all_norms: list[torch.Tensor] = []
+    pairs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    for x_gpu, s_t, _, bounds in dom_batches:
+        tok_idx = s_t[bounds[e]:bounds[e + 1]]
+        n_d = len(tok_idx)
+        n_e += n_d
+        if n_d == 0:
+            continue
+        ti = torch.from_numpy(tok_idx).to(device, dtype=torch.long)
+        xe = x_gpu.index_select(0, ti)
+
+        gc = F.linear(xe, wg).float()
+        uc = F.linear(xe, wu).float()
+        gq = F.linear(xe, wg_q).float()
+        uq = F.linear(xe, wu_q).float()
+        if swiglu_limit is not None and swiglu_limit > 0.0:
+            gc = gc.clamp(max=swiglu_limit)
+            uc = uc.clamp(min=-swiglu_limit, max=swiglu_limit)
+            gq = gq.clamp(max=swiglu_limit)
+            uq = uq.clamp(min=-swiglu_limit, max=swiglu_limit)
+        mid_c = F.silu(gc) * uc
+        mid_q = (F.silu(gq) * uq).to(torch.bfloat16).float()
+        mn = torch.maximum(mid_c.norm(dim=-1), mid_q.norm(dim=-1))
+        all_norms.append(mn)
+        pairs.append((mid_c, mid_q, mn))
+
+    if n_e < 32:
+        He_id = torch.eye(I, device=device, dtype=torch.float32)
+        damp_mid = max(base_damp + cold_damp, 0.05)
+        H_ref = He_id.clone()
+        H_ref.diagonal().add_(damp_mid)
+        return Wd_r, He_id, H_ref, damp_mid
+
+    med_mn = float(torch.cat(all_norms).median().item())
+    cap_mn = max(bos_clip_mult * med_mn, 1e-4)
+    for mid_c, mid_q, mn in pairs:
+        scale = (cap_mn / mn.clamp_min(1e-8)).clamp_max(1.0)
+        for off in range(0, len(mid_c), 4096):
+            sc = scale[off:off + 4096].unsqueeze(1)
+            mr_c = apply_rht128(mid_c[off:off + 4096] * sc, H128, s_mid)
+            mr_q = apply_rht128(mid_q[off:off + 4096] * sc, H128, s_mid)
+            He_qq.addmm_(mr_q.t(), mr_q)
+            He_qc.addmm_(mr_q.t(), mr_c)
+
+    He_qq /= float(n_e)
+    He_qc /= float(n_e)
+    damp_mid = max(base_damp, 250.0 / float(n_e))
+    lam = max(damp_mid * float(He_qq.diagonal().mean().item()), 1e-6)
+    H_ref = He_qq.clone()
+    H_ref.diagonal().add_(lam)
+
+    if n_e < min_shift_tokens:
+        return Wd_r, He_qq, H_ref, damp_mid
+
+    # Solve (He_qq + lam*I) @ W_target^T = (He_qc + lam*I) @ Wd_r^T
+    rhs_mat = He_qc.clone()
+    rhs_mat.diagonal().add_(lam)
+    try:
+        W_shift = torch.linalg.solve(H_ref, rhs_mat @ Wd_r.float().t()).t()
+    except RuntimeError:
+        return Wd_r, He_qq, H_ref, damp_mid
+
+    if not torch.isfinite(W_shift).all():
+        return Wd_r, He_qq, H_ref, damp_mid
+
+    # Trust-region cap on shift delta to guarantee OOD stability
+    delta = W_shift - Wd_r.float()
+    d_norm = float(delta.norm().item())
+    w_norm = max(float(Wd_r.float().norm().item()), 1e-8)
+    if max_rel_shift > 0.0 and d_norm > max_rel_shift * w_norm:
+        W_shift = Wd_r.float() + delta * ((max_rel_shift * w_norm) / d_norm)
+
+    return W_shift, He_qq, H_ref, damp_mid
+
+
+@torch.no_grad()
 def run_stage1_sensitivity(
     source_dir: str | Path,
     capture_dir: str | Path | list[str | Path],
@@ -683,34 +890,56 @@ def solve_global_rd_allocation(
     non_moe_dir: str | Path | None = None,
     uniform_prior: float = 0.35,
     codec: str = "symvq",
+    min_tier: int = 0,
+    max_tier: int | None = None,
 ) -> Path:
     """Exact O(N log N) cross-layer convex RD allocator across ALL layers x experts x {gate_up, down}.
 
-    Supports both v4.1 SymVQ and v4.2 Trellis-L14 Gaussian R(D) curves (with uniform OOD protection prior).
+    Supports v4.1 SymVQ (5 tiers: 2.0..4.0), v4.2 Trellis-L14 (5 tiers: 2.0..4.0), and
+    v4.4 Lex4 v3 (`trellis_l14_v3`, 7 tiers: 2.0..5.0 bpw) with configurable `[min_tier, max_tier]`.
     """
     spec = parse_moe_model_spec(source_dir, fallback_dir=non_moe_dir)
     target_layers = layers if layers is not None else spec.moe_layers
     sens_dir = Path(work_dir) / "sensitivity"
     sc_bpw = scale_overhead_bpw(spec.hidden_size, spec.intermediate_size, spec.gated)
+
+    n_tiers = codec_num_tiers(codec)
+    tier_bpw = tuple(2.0 + 0.5 * t for t in range(n_tiers))
+    min_t = max(0, int(min_tier))
+    max_t = (n_tiers - 1) if max_tier is None else min(n_tiers - 1, int(max_tier))
+    assert 0 <= min_t <= max_t < n_tiers, f"Invalid tier bounds [{min_t}, {max_t}] for codec={codec}"
+    min_bpw = tier_bpw[min_t]
+    max_bpw = tier_bpw[max_t]
+
     target_code_bpw = float(target_eff_bpw) - sc_bpw
-    assert 2.0 <= target_code_bpw <= 4.0, f"Target code bpw {target_code_bpw:.4f} out of [2.0, 4.0]"
+    if min_bpw - 1e-4 <= target_code_bpw < min_bpw:
+        target_code_bpw = min_bpw
+    elif max_bpw < target_code_bpw <= max_bpw + 1e-4:
+        target_code_bpw = max_bpw
+    assert min_bpw <= target_code_bpw <= max_bpw, (
+        f"Target code bpw {target_code_bpw:.4f} out of [{min_bpw}, {max_bpw}] (min_tier={min_t}, max_tier={max_t})"
+    )
 
     E = spec.num_experts
     nL = len(target_layers)
     slots_per_expert = 3 if spec.gated else 2  # gate_up=2 slots, down=1 slot
     total_slots = nL * E * slots_per_expert
-    avail_halfbit_steps = int(round((target_code_bpw - 2.0) * total_slots / 0.5))
+    avail_halfbit_steps = int(round((target_code_bpw - min_bpw) * total_slots / 0.5))
 
     def _win_p98(v: np.ndarray, mult: float = 3.0) -> np.ndarray:
         p98 = float(np.percentile(v, 98.0))
         return np.minimum(v, mult * p98) if p98 > 0.0 else v
 
     # Build distortion table D[li, e, mi, t] (mi=0: gate_up cost=2, mi=1: down cost=1)
-    D = np.zeros((nL, E, 2, 5), dtype=np.float64)
-    gauss_mse = TRELLIS_L14_GAUSS_MSE if codec == "trellis_l14" else TIER_GAUSS_MSE
+    D = np.zeros((nL, E, 2, n_tiers), dtype=np.float64)
+    if codec == "trellis_l14_v3":
+        gauss_mse = TRELLIS_V3_GAUSS_MSE
+    elif codec == "trellis_l14":
+        gauss_mse = TRELLIS_L14_GAUSS_MSE
+    else:
+        gauss_mse = TIER_GAUSS_MSE
     ratios = np.array(gauss_mse, dtype=np.float64) / gauss_mse[1]
-    # When allocating for Trellis-L14 from a SymVQ 2.50b Stage 1 probe, scale pred_snr cleanly
-    codec_gain = (TRELLIS_L14_GAUSS_MSE[1] / TIER_GAUSS_MSE[1]) if codec == "trellis_l14" else 1.0
+    codec_gain = (gauss_mse[1] / TIER_GAUSS_MSE[1]) if codec in ("trellis_l14", "trellis_l14_v3") else 1.0
     u = float(uniform_prior)
     for li, L in enumerate(target_layers):
         rec = json.loads((sens_dir / f"layer_{L:05d}.json").read_text())
@@ -735,16 +964,16 @@ def solve_global_rd_allocation(
             D[li, :, 1, :] = (wn * 1.0 * m_dn * codec_gain)[:, None] * ratios[None, :]
 
     # Exact greedy convex-hull slope max-heap (O(N log N), < 0.1s for 24,192 matrices!)
-    choice = np.zeros((nL, E, 2), dtype=np.int32)
+    choice = np.full((nL, E, 2), min_t, dtype=np.int32)
     costs = (2 if spec.gated else 1, 1)
 
     def _best_hull_move(li: int, e: int, mi: int, cur: int):
-        if cur >= 4:
+        if cur >= max_t:
             return None
         c_base = costs[mi]
         best_slope, best_nxt, best_c = -1.0, -1, 0
         d_cur = D[li, e, mi, cur]
-        for nxt in range(cur + 1, 5):
+        for nxt in range(cur + 1, max_t + 1):
             sc = c_base * (nxt - cur)
             slope = (d_cur - D[li, e, mi, nxt]) / float(sc)
             if slope > best_slope:
@@ -757,7 +986,7 @@ def solve_global_rd_allocation(
     for li in range(nL):
         for e in range(E):
             for mi in (0, 1):
-                mv = _best_hull_move(li, e, mi, 0)
+                mv = _best_hull_move(li, e, mi, min_t)
                 if mv is not None:
                     heapq.heappush(heap, mv)
 
@@ -778,20 +1007,27 @@ def solve_global_rd_allocation(
         if mv is not None:
             heapq.heappush(heap, mv)
 
-    real_code_bpw = 2.0 + used_steps * 0.5 / float(total_slots)
+    real_code_bpw = min_bpw + used_steps * 0.5 / float(total_slots)
     real_eff_bpw = real_code_bpw + sc_bpw
 
     alloc_layers: dict[str, Any] = {}
     total_params = nL * E * ((2 * spec.intermediate_size if spec.gated else spec.intermediate_size) * spec.hidden_size + spec.hidden_size * spec.intermediate_size)
     est_gb = total_params * real_eff_bpw / 8.0 / 1e9
     est_gib = total_params * real_eff_bpw / 8.0 / (1024.0 ** 3)
-    print(f"\n=== GLOBAL CROSS-LAYER RD ALLOCATION ({nL} layers, target={target_eff_bpw:.4f} -> exact={real_eff_bpw:.4f} bpw, u_prior={u:.2f}, {est_gb:.2f} GB / {est_gib:.2f} GiB MoE) ===", flush=True)
+    show_tiers = list(range(min_t, max_t + 1))
+    tier_hdr = ",".join(f"{tier_bpw[t]:.1f}" for t in show_tiers)
+    print(
+        f"\n=== GLOBAL CROSS-LAYER RD ALLOCATION ({nL} layers, codec={codec}, tiers=[{tier_hdr}], "
+        f"target={target_eff_bpw:.4f} -> exact={real_eff_bpw:.4f} bpw, u_prior={u:.2f}, "
+        f"{est_gb:.2f} GB / {est_gib:.2f} GiB MoE) ===",
+        flush=True,
+    )
     for li, L in enumerate(target_layers):
         t_gu = choice[li, :, 0].tolist()
         t_dn = choice[li, :, 1].tolist()
-        c_gu = {TIER_CODE_BPW[t]: t_gu.count(t) for t in range(5)}
-        c_dn = {TIER_CODE_BPW[t]: t_dn.count(t) for t in range(5)}
-        l_code_bpw = (sum(TIER_CODE_BPW[t] * costs[0] for t in t_gu) + sum(TIER_CODE_BPW[t] * costs[1] for t in t_dn)) / float(E * slots_per_expert)
+        c_gu = [t_gu.count(t) for t in show_tiers]
+        c_dn = [t_dn.count(t) for t in show_tiers]
+        l_code_bpw = (sum(tier_bpw[t] * costs[0] for t in t_gu) + sum(tier_bpw[t] * costs[1] for t in t_dn)) / float(E * slots_per_expert)
         l_err = float(sum(D[li, e, 0, t_gu[e]] + D[li, e, 1, t_dn[e]] for e in range(E)))
         l_snr = -10.0 * math.log10(max(l_err, 1e-12))
         alloc_layers[str(L)] = {
@@ -801,18 +1037,21 @@ def solve_global_rd_allocation(
             "tier_fc1": t_gu,
             "tier_fc2": t_dn,
         }
+        gu_s = ",".join(f"{c:3d}" for c in c_gu)
+        dn_s = ",".join(f"{c:3d}" for c in c_dn)
         print(
             f"  L{L:02d}: {l_code_bpw + sc_bpw:.3f} bpw (pred {l_snr:5.2f} dB) | "
-            f"gu=[{c_gu[2.0]:3d},{c_gu[2.5]:2d},{c_gu[3.0]:3d},{c_gu[3.5]:3d},{c_gu[4.0]:2d}] "
-            f"dn=[{c_dn[2.0]:3d},{c_dn[2.5]:2d},{c_dn[3.0]:3d},{c_dn[3.5]:3d},{c_dn[4.0]:2d}]",
+            f"gu=[{gu_s}] dn=[{dn_s}]",
             flush=True,
         )
 
-    sfx = "_trellis" if codec == "trellis_l14" else ""
+    sfx = "_trellis_v3" if codec == "trellis_l14_v3" else ("_trellis" if codec == "trellis_l14" else "")
     out_path = Path(work_dir) / f"allocation_{target_eff_bpw:.2f}bpw{sfx}.json"
     out_path.write_text(json.dumps({
         "model_arch": spec.model_arch,
         "codec": codec,
+        "min_tier": min_t,
+        "max_tier": max_t,
         "target_eff_bpw": target_eff_bpw,
         "uniform_prior": u,
         "real_code_bpw": round(real_code_bpw, 5),
@@ -823,6 +1062,65 @@ def solve_global_rd_allocation(
         "layers": alloc_layers,
     }, indent=2))
     print(f"Saved global allocation -> {out_path}", flush=True)
+    return out_path
+
+
+def make_uniform_allocation(
+    source_dir: str | Path,
+    work_dir: str | Path,
+    *,
+    tier: int = 4,
+    layers: list[int] | None = None,
+    non_moe_dir: str | Path | None = None,
+    codec: str = "trellis_l14",
+) -> Path:
+    """Emit a uniform-tier allocation JSON (e.g. tier=4 -> 4.00 bpw, tier=6 -> 5.00 bpw) without Stage 1."""
+    n_tiers = codec_num_tiers(codec)
+    if not (0 <= int(tier) < n_tiers):
+        raise ValueError(f"Uniform tier must be in 0..{n_tiers - 1} for codec={codec}, got {tier}")
+    spec = parse_moe_model_spec(source_dir, fallback_dir=non_moe_dir)
+    target_layers = layers if layers is not None else spec.moe_layers
+    Path(work_dir).mkdir(parents=True, exist_ok=True)
+    sc_bpw = scale_overhead_bpw(spec.hidden_size, spec.intermediate_size, spec.gated)
+    code_bpw = 2.0 + 0.5 * int(tier)
+    eff_bpw = code_bpw + sc_bpw
+    E = spec.num_experts
+    nL = len(target_layers)
+    total_params = nL * E * (
+        (2 * spec.intermediate_size if spec.gated else spec.intermediate_size) * spec.hidden_size
+        + spec.hidden_size * spec.intermediate_size
+    )
+    est_gb = total_params * eff_bpw / 8.0 / 1e9
+    est_gib = total_params * eff_bpw / 8.0 / (1024.0 ** 3)
+    alloc_layers = {
+        str(L): {
+            "code_bpw": round(code_bpw, 4),
+            "eff_bpw": round(eff_bpw, 4),
+            "pred_snr_db": None,
+            "tier_fc1": [int(tier)] * E,
+            "tier_fc2": [int(tier)] * E,
+        }
+        for L in target_layers
+    }
+    sfx = "_trellis_v3" if codec == "trellis_l14_v3" else ("_trellis" if codec == "trellis_l14" else "")
+    out_path = Path(work_dir) / f"allocation_{code_bpw:.2f}bpw_uniform{sfx}.json"
+    out_path.write_text(json.dumps({
+        "model_arch": spec.model_arch,
+        "codec": codec,
+        "target_eff_bpw": round(eff_bpw, 5),
+        "uniform_prior": 1.0,
+        "real_code_bpw": round(code_bpw, 5),
+        "scale_bpw": round(sc_bpw, 5),
+        "real_eff_bpw": round(eff_bpw, 5),
+        "est_moe_gb": round(est_gb, 3),
+        "est_moe_gib": round(est_gib, 3),
+        "layers": alloc_layers,
+    }, indent=2))
+    print(
+        f"Saved uniform T{tier} ({code_bpw:.2f} code / {eff_bpw:.4f} eff bpw, "
+        f"{est_gb:.2f} GB / {est_gib:.2f} GiB MoE, codec={codec}) allocation -> {out_path}",
+        flush=True,
+    )
     return out_path
 
 
@@ -841,6 +1139,7 @@ def run_stage2_encode(
     boundary_damp: float | None = 0.10,
     cold_damp: float = 0.50,
     bos_clip_mult: float = 3.0,
+    down_shift: bool = True,
     codec: str = "symvq",
     device: torch.device | str = "cuda:0",
 ) -> Path:
@@ -855,8 +1154,15 @@ def run_stage2_encode(
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    is_trellis = (codec == "trellis_l14")
-    if is_trellis:
+    is_trellis_v3 = (codec == "trellis_l14_v3")
+    is_trellis_v2 = (codec == "trellis_l14")
+    is_trellis = is_trellis_v2 or is_trellis_v3
+    if is_trellis_v3:
+        g_bf16_u16, g_f32 = build_trellis_v3_lut(dev)
+        g_u16_np = g_bf16_u16.cpu().numpy()
+        cbs_blob = {tid: (g_u16_np, 1.0) for tid in range(7)}
+        codecs = None
+    elif is_trellis_v2:
         g_u8, g_f32, g_scale = build_trellis_l14_lut(dev)
         g_u8_np = g_u8.cpu().numpy()
         cbs_blob = {tid: (g_u8_np, g_scale) for tid in range(5)}
@@ -867,18 +1173,21 @@ def run_stage2_encode(
         g_f32 = None
 
     H128 = make_hadamard_128(dev, torch.float32)
+    H128_t = H128.t().contiguous()
     E, H, I = spec.num_experts, spec.hidden_size, spec.intermediate_size
     fc1_n = (2 * I) if spec.gated else I
     ws_eval = LexiconV4Workspace(H, I, E, spec.top_k, dev, gated=spec.gated, init_max_tokens=256)
     first_moe, last_moe = spec.moe_layers[0], spec.moe_layers[-1]
 
+    ver_num = 3 if is_trellis_v3 else (2 if is_trellis_v2 else 1)
+    rec_ver = "4.4_trellis_l14_v3" if is_trellis_v3 else ("4.2_trellis_l14" if is_trellis_v2 else "4.1_multidomain_e2e")
     manifest_path = out_dir / "lex4-manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {
         "schema": "lexicon_v4",
-        "version": 2 if is_trellis else 1,
+        "version": ver_num,
         "codec": codec,
         "encoder_recipe": {
-            "version": "4.2_trellis_l14" if is_trellis else "4.1_multidomain_e2e",
+            "version": rec_ver,
             "codec": codec,
             "domains": [lbl for lbl, _ in dom_specs],
             "calib_tokens_per_domain": int(calib_tokens),
@@ -886,6 +1195,7 @@ def run_stage2_encode(
             "boundary_damp": float(boundary_damp) if boundary_damp is not None else float(base_damp),
             "cold_damp": float(cold_damp),
             "bos_clip_mult": float(bos_clip_mult),
+            "down_shift": bool(down_shift),
             "uniform_prior": alloc.get("uniform_prior"),
         },
         "geometry": asdict(spec),
@@ -898,7 +1208,8 @@ def run_stage2_encode(
 
     print(
         f"[Stage2] codec={codec} | Domains={[lbl for lbl, _ in dom_specs]} | calib_tokens/domain={calib_tokens} | "
-        f"base_damp={base_damp} boundary_damp={boundary_damp} cold_damp={cold_damp} bos_clip={bos_clip_mult}x",
+        f"base_damp={base_damp} boundary_damp={boundary_damp} cold_damp={cold_damp} "
+        f"bos_clip={bos_clip_mult}x down_shift={down_shift}",
         flush=True,
     )
     t_all = time.perf_counter()
@@ -983,27 +1294,55 @@ def run_stage2_encode(
 
             if is_trellis:
                 L_in = precompute_ldlq_L(H_in_e, blk=128, damp_rel=d_in)
-                L_md = precompute_ldlq_L(He_mid, blk=128, damp_rel=d_mid)
-                _, p0_1, sc1 = ldlq_quantize_trellis_l14(
-                    W_gu, t1, g_f32, L_unit_cached=L_in, refit_H=H_in_ref,
-                )
-                _, p0_2, sc2 = ldlq_quantize_trellis_l14(
-                    Wd_r, t2, g_f32, L_unit_cached=L_md, refit_H=H_mid_ref,
-                )
-                b1 = serialize_matrix_payload(fc1_n, H, t1, p0_1, None, None, sc1, group_size=0, scale_bytes=2, codec="trellis_l14")
-                b2 = serialize_matrix_payload(H, I, t2, p0_2, None, None, sc2, group_size=0, scale_bytes=2, codec="trellis_l14")
+                if is_trellis_v3:
+                    Q_gu, p0_1, sc1 = ldlq_quantize_trellis_v3(
+                        W_gu, t1, g_f32, L_unit_cached=L_in, refit_H=H_in_ref,
+                    )
+                else:
+                    Q_gu, p0_1, sc1 = ldlq_quantize_trellis_l14(
+                        W_gu, t1, g_f32, L_unit_cached=L_in, refit_H=H_in_ref,
+                    )
+                if down_shift:
+                    wg_q = inv_rht128(Q_gu[:I], H128_t, s_in)
+                    wu_q = inv_rht128(Q_gu[I:], H128_t, s_in)
+                    Wd_tgt, He_mid_use, H_mid_ref_use, d_mid_use = compute_shifted_down_target_and_hessian(
+                        dom_batches, e, wg, wu, wg_q, wu_q, Wd_r, H128, s_mid, spec.swiglu_limit, dev,
+                        base_damp=layer_base_damp, cold_damp=cold_damp, bos_clip_mult=bos_clip_mult,
+                    )
+                else:
+                    Wd_tgt, He_mid_use, H_mid_ref_use, d_mid_use = Wd_r, He_mid, H_mid_ref, d_mid
+                L_md = precompute_ldlq_L(He_mid_use, blk=128, damp_rel=d_mid_use)
+                if is_trellis_v3:
+                    _, p0_2, sc2 = ldlq_quantize_trellis_v3(
+                        Wd_tgt, t2, g_f32, L_unit_cached=L_md, refit_H=H_mid_ref_use,
+                    )
+                else:
+                    _, p0_2, sc2 = ldlq_quantize_trellis_l14(
+                        Wd_tgt, t2, g_f32, L_unit_cached=L_md, refit_H=H_mid_ref_use,
+                    )
+                b1 = serialize_matrix_payload(fc1_n, H, t1, p0_1, None, None, sc1, group_size=0, scale_bytes=2, codec=codec)
+                b2 = serialize_matrix_payload(H, I, t2, p0_2, None, None, sc2, group_size=0, scale_bytes=2, codec=codec)
             else:
                 c1, c2 = codecs[t1], codecs[t2]
                 blk1, blk2 = max(4, c1.dim), max(4, c2.dim)
                 L_in = precompute_ldlq_L(H_in_e, blk=blk1, damp_rel=d_in)
-                L_md = precompute_ldlq_L(He_mid, blk=blk2, damp_rel=d_mid)
-                _, _, idx1, sgn1, sc1 = ldlq_quantize_matrix(
+                Q_gu, _, idx1, sgn1, sc1 = ldlq_quantize_matrix(
                     W_gu, None, c1.encode_decode_full, vec_dim=c1.dim, ldlq_block=blk1, group_size=H,
                     scale_dtype="fp16", L_unit_cached=L_in, refit_H=H_in_ref, return_codes=True,
                 )
+                if down_shift:
+                    wg_q = inv_rht128(Q_gu[:I], H128_t, s_in)
+                    wu_q = inv_rht128(Q_gu[I:], H128_t, s_in)
+                    Wd_tgt, He_mid_use, H_mid_ref_use, d_mid_use = compute_shifted_down_target_and_hessian(
+                        dom_batches, e, wg, wu, wg_q, wu_q, Wd_r, H128, s_mid, spec.swiglu_limit, dev,
+                        base_damp=layer_base_damp, cold_damp=cold_damp, bos_clip_mult=bos_clip_mult,
+                    )
+                else:
+                    Wd_tgt, He_mid_use, H_mid_ref_use, d_mid_use = Wd_r, He_mid, H_mid_ref, d_mid
+                L_md = precompute_ldlq_L(He_mid_use, blk=blk2, damp_rel=d_mid_use)
                 _, _, idx2, sgn2, sc2 = ldlq_quantize_matrix(
-                    Wd_r, None, c2.encode_decode_full, vec_dim=c2.dim, ldlq_block=blk2, group_size=I,
-                    scale_dtype="fp16", L_unit_cached=L_md, refit_H=H_mid_ref, return_codes=True,
+                    Wd_tgt, None, c2.encode_decode_full, vec_dim=c2.dim, ldlq_block=blk2, group_size=I,
+                    scale_dtype="fp16", L_unit_cached=L_md, refit_H=H_mid_ref_use, return_codes=True,
                 )
                 p0_1, p1_1, p2_1 = pack_tier_planes(t1, idx1, sgn1)
                 p0_2, p1_2, p2_2 = pack_tier_planes(t2, idx2, sgn2)
@@ -1110,3 +1449,111 @@ def run_stage2_encode(
         flush=True,
     )
     return manifest_path
+
+
+def _parse_layers_arg(raw: str | None) -> list[int] | None:
+    if not raw:
+        return None
+    out: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            out.extend(range(int(a), int(b) + 1))
+        else:
+            out.append(int(part))
+    return sorted(set(out))
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    p = argparse.ArgumentParser(prog="python -m lex4.engine.encoder", description="Lex4 universal MoE `.lex4` encoder")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p1 = sub.add_parser("stage1", help="Stage 1: cross-layer multi-domain exact E2E SwiGLU sensitivity")
+    p1.add_argument("--source-dir", required=True)
+    p1.add_argument("--capture-dir", required=True, help="Single dir or comma-separated `label=path,...`")
+    p1.add_argument("--work-dir", required=True)
+    p1.add_argument("--non-moe-dir", default=None)
+    p1.add_argument("--layers", default=None, help="Optional subset e.g. `0-3,39`")
+    p1.add_argument("--calib-tokens", type=int, default=24576)
+    p1.add_argument("--base-damp", type=float, default=0.15)
+    p1.add_argument("--cold-damp", type=float, default=0.50)
+    p1.add_argument("--bos-clip-mult", type=float, default=3.0)
+    p1.add_argument("--device", default="cuda:0")
+
+    pa = sub.add_parser("allocate", help="Global convex RD allocation across all layers x experts")
+    pa.add_argument("--source-dir", required=True)
+    pa.add_argument("--work-dir", required=True)
+    pa.add_argument("--target-bpw", type=float, required=True)
+    pa.add_argument("--non-moe-dir", default=None)
+    pa.add_argument("--layers", default=None)
+    pa.add_argument("--uniform-prior", type=float, default=0.35)
+    pa.add_argument("--min-tier", type=int, default=0)
+    pa.add_argument("--max-tier", type=int, default=None)
+    pa.add_argument("--codec", choices=("trellis_l14_v3", "trellis_l14", "symvq"), default="trellis_l14")
+
+    pu = sub.add_parser("uniform", help="Emit uniform-tier allocation JSON (skips Stage 1)")
+    pu.add_argument("--source-dir", required=True)
+    pu.add_argument("--work-dir", required=True)
+    pu.add_argument("--tier", type=int, default=4, choices=(0, 1, 2, 3, 4, 5, 6))
+    pu.add_argument("--non-moe-dir", default=None)
+    pu.add_argument("--layers", default=None)
+    pu.add_argument("--codec", choices=("trellis_l14_v3", "trellis_l14", "symvq"), default="trellis_l14")
+
+    p2 = sub.add_parser("stage2", help="Stage 2: encode `.lex4` layer files + GPU self-verify")
+    p2.add_argument("--source-dir", required=True)
+    p2.add_argument("--capture-dir", required=True, help="Single dir or comma-separated `label=path,...`")
+    p2.add_argument("--alloc-json", required=True)
+    p2.add_argument("--output-dir", required=True)
+    p2.add_argument("--non-moe-dir", default=None)
+    p2.add_argument("--layers", default=None)
+    p2.add_argument("--calib-tokens", type=int, default=32768)
+    p2.add_argument("--eval-heldout-tokens", type=int, default=2048)
+    p2.add_argument("--base-damp", type=float, default=0.30)
+    p2.add_argument("--boundary-damp", type=float, default=0.10)
+    p2.add_argument("--cold-damp", type=float, default=0.50)
+    p2.add_argument("--bos-clip-mult", type=float, default=3.0)
+    p2.add_argument("--no-down-shift", action="store_true")
+    p2.add_argument("--codec", choices=("trellis_l14_v3", "trellis_l14", "symvq"), default="trellis_l14")
+    p2.add_argument("--device", default="cuda:0")
+
+    args = p.parse_args(argv)
+    layers = _parse_layers_arg(args.layers)
+    if args.cmd == "stage1":
+        run_stage1_sensitivity(
+            args.source_dir, args.capture_dir, args.work_dir,
+            non_moe_dir=args.non_moe_dir, layers=layers,
+            calib_tokens=args.calib_tokens, base_damp=args.base_damp,
+            cold_damp=args.cold_damp, bos_clip_mult=args.bos_clip_mult,
+            device=args.device,
+        )
+    elif args.cmd == "allocate":
+        solve_global_rd_allocation(
+            args.source_dir, args.work_dir, target_eff_bpw=args.target_bpw,
+            layers=layers, non_moe_dir=args.non_moe_dir,
+            uniform_prior=args.uniform_prior, codec=args.codec,
+            min_tier=args.min_tier, max_tier=args.max_tier,
+        )
+    elif args.cmd == "uniform":
+        make_uniform_allocation(
+            args.source_dir, args.work_dir, tier=args.tier,
+            layers=layers, non_moe_dir=args.non_moe_dir, codec=args.codec,
+        )
+    elif args.cmd == "stage2":
+        run_stage2_encode(
+            args.source_dir, args.capture_dir, args.alloc_json, args.output_dir,
+            non_moe_dir=args.non_moe_dir, layers=layers,
+            calib_tokens=args.calib_tokens, eval_heldout_tokens=args.eval_heldout_tokens,
+            base_damp=args.base_damp, boundary_damp=args.boundary_damp,
+            cold_damp=args.cold_damp, bos_clip_mult=args.bos_clip_mult,
+            down_shift=not args.no_down_shift, codec=args.codec, device=args.device,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
