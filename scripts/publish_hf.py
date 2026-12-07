@@ -106,11 +106,12 @@ def main() -> int:
     )
 
     batches: list[tuple[str, list[str]]] = []
+    bsz = max(1, int(args.batch_size))
     if meta_files:
         batches.append(("configs & manifests", meta_files))
-    if safe_files:
-        batches.append(("non-MoE safetensors", safe_files))
-    bsz = max(1, int(args.batch_size))
+    for i in range(0, len(safe_files), bsz):
+        chunk = safe_files[i : i + bsz]
+        batches.append((f"non-MoE safetensors {chunk[0]}..{chunk[-1]}", chunk))
     for i in range(0, len(lex4_files), bsz):
         chunk = lex4_files[i : i + bsz]
         batches.append((f".lex4 layers {chunk[0]}..{chunk[-1]}", chunk))
