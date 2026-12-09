@@ -15,7 +15,7 @@ tags:
 
 # Qwen4-35B-A3B-LEX4-v3-4.25bpw
 
-**4.25 bpw convex rate-distortion Trellis-L14 `.lex4` v3 quantization of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)** — **100% RAM-resident** on a single 128 GB NVIDIA DGX Spark (Blackwell GB10 / SM121a), achieving **`26.93 mnat` multi-domain KL vs. BF16 gold** across all 248,320 vocabulary logits and **`92.2 / 100.0` (`#1 vLLM · #1 Staggered C4 · #2 / 26 overall`)** on the official 7-lane [SparkModelBench](https://enntity.github.io/sparkmodelbench/?model=Qwen4-35B-A3B) suite, powered by [**Lex4**](https://github.com/lex4-dev/lex4) ([lex4.dev](https://lex4.dev)).
+**4.25 bpw convex rate-distortion Trellis-L14 `.lex4` v3 quantization of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)** — **100% RAM-resident** on a single 128 GB NVIDIA DGX Spark (Blackwell GB10 / SM121a), achieving **`26.93 mnat` multi-domain KL vs. BF16 gold** across all 248,320 vocabulary logits and **`93.5 / 100.0` (`#1 / 32 on 1× DGX Spark · #1 overall · #1 Staggered C4 · #1 vLLM`)** on the official 7-lane [SparkModelBench](https://enntity.github.io/sparkmodelbench/?model=Qwen4-35B-A3B) suite, powered by [**Lex4**](https://github.com/lex4-dev/lex4) ([lex4.dev](https://lex4.dev)).
 
 | Spec | Value |
 |---|---|
@@ -23,7 +23,7 @@ tags:
 | **MoE Codec** | `.lex4` v3 (`trellis_l14_v3`) `4.25 bpw` convex rate-distortion Trellis-L14 across all 40 trunk MoE layers (`E=256, H=2048, I=512, top-8`, tiers `3.0–5.0 bpw`) |
 | **Disk Footprint** | **`66.36 GB`** standalone (`17.14 GB` `.lex4` MoE layers + `40.96 GB` untouched BF16 PLE N-gram table + `8.26 GB` untouched BF16 dense/attention/HC/vision/vocab/MTP; strips `64.42 GB` of BF16 trunk experts) |
 | **KV Cache Headroom (1× Spark)** | **`2.17M` FP8 KV tokens (`7.22×` @ 300K context)** or **`3.38M` native SM121a NVFP4 KV tokens (`11.28×` @ 300K)** |
-| **Serving Engine** | Official vLLM (`vllm/vllm-openai:qwen4-arm64-cu132`) + Apache-2.0 [Lex4 v3 SM121a plugin](https://github.com/lex4-dev/lex4) (`mma_v14`) |
+| **Serving Engine** | Official vLLM (`vllm/vllm-openai:qwen4-arm64-cu132`) + Apache-2.0 [Lex4 v3 SM121a plugin](https://github.com/lex4-dev/lex4) (`mma_v16`) |
 
 ---
 
@@ -48,13 +48,13 @@ Unedited 7-lane run (`decode prefill c4 quality needles fidelity concurrency`, z
 
 | Pillar | Score | Measured Result |
 |---|---:|---|
-| **SparkIndex Composite** | **`92.2 / 100.0`** | **`#1 vLLM · #1 Staggered C4 · #2 / 26 overall`** on `Qwen4-35B-A3B` |
-| **RigMark Quality** | **`21.7 / 25.0`** | **`10/12` tasks passed** (`302.2 s`; both Go tasks incl. `gofmt`) + **`15/15` decode gates** |
-| **Distribution Fidelity & Needles** | **`20.0 / 20.0`** | **`24/24` 2-hop needles** (16K–128K) · **`1.32011` short / `0.61274` 32K NLL** (`0.92029` overall, `0` non-finite) |
-| **SparkGLM Staggered C4** | **`20.0 / 20.0`** | **`20.61 s` median wall** (`20.23 s` best) · **`1.43 s` max visible gap** · all streams complete |
-| **RigMark Prefill** | **`13.4 / 15.0`** | `5,722` (8K) / `5,928` (32K) / `5,893` (64K) / `5,776` (128K) / `5,447` (262K) tok/s cold · `0.09 s` warm replay |
-| **RigMark Decode** | **`10.1 / 12.0`** | `149.19` code / **`90.66` prose** / **`267.20` structured** tok/s · **`15/15` gates** |
-| **RigMark Concurrency** | **`7.0 / 8.0`** | `125.2` (C1) / `163.2` (C2) / `265.6` (C4) / `364.1` (C8, peak `412.0`) aggregate tok/s |
+| **SparkIndex Composite** | **`93.5 / 100.0`** | **`#1 / 32 on 1× DGX Spark · #1 overall · #1 Staggered C4 · #1 vLLM`** on `Qwen4-35B-A3B` |
+| **RigMark Quality** | **`21.7 / 25.0`** | **`10/12` tasks passed** (`214.4 s`; 4/4 coding incl. both Go `gofmt` checks) + **`15/15` decode gates** |
+| **Distribution Fidelity & Needles** | **`20.0 / 20.0`** | **`24/24` 2-hop needles** (16K–128K, `122.6 s`) · **`1.31872` short / `0.61131` 32K NLL** (`0.91888` overall, `0` non-finite) |
+| **SparkGLM Staggered C4** | **`20.0 / 20.0`** | **`18.56 s` median wall** (`18.40 s` best) · **`1.20 s` max visible gap** · all streams complete |
+| **RigMark Prefill** | **`14.8 / 15.0`** | **`6,828` (8K) / `7,088` (32K) / `7,070` (64K) / `6,907` (128K) / `6,428` (262K) tok/s cold** · `0.09 s` warm replay |
+| **RigMark Decode** | **`9.7 / 12.0`** | **`158.97` code** (`164.8` peak) / **`91.29` prose** (`95.6` peak) / **`277.42` structured** (`279.2` peak) tok/s · **`15/15` gates** |
+| **RigMark Concurrency** | **`7.3 / 8.0`** | `126.9` (C1) / `161.2` (C2) / `237.0` (C4) / **`406.1` (C8, peak `416.1`)** aggregate tok/s |
 
 ---
 
@@ -78,15 +78,25 @@ hf download Lex4-dev/Qwen4-35B-A3B-LEX4-v3-4.25bpw --local-dir ~/models/Qwen4-35
 
 ```bash
 docker run -d --name lex4-qwen4 --gpus all --ipc=host --network=host \
+  --cpuset-cpus 5-9,15-19 \
   --entrypoint vllm \
   -v ~/models:/models:ro \
   -e LEX4_PREFILL_CHUNK=8192 \
   -e LEX4_V3_PREFILL_FP8=1 \
+  -e LEX4_V3_PREFILL_V45=1 \
+  -e LEX4_V3_PREFILL_RED_BF16=1 \
+  -e LEX4_V3_V45_MIN_T=1024 \
+  -e LEX4_SM121_HC_FUSED=1 \
+  -e LEX4_SM121_HC_I8=1 \
+  -e LEX4_SM121_HC_CUTEDSL=1 \
+  -e LEX4_SM121_QSA_TUNED=1 \
+  -e LEX4_SM121_QSA_FP8=1 \
   -e LEX4_W8A16_DENSE=1 \
   -e LEX4_W8A16_HC=1 \
   -e LEX4_W8A16_SHARED_EXPERT=1 \
   -e LEX4_PREFILL_DENSE_FP8=1 \
   -e LEX4_PREFILL_HC_BF16=1 \
+  -e LEX4_FP8_PAD64=1 \
   -e VLLM_USE_RUST_FRONTEND=1 \
   lex4:qwen4-spark \
   serve /models/Qwen4-35B-A3B-LEX4-v3-4.25bpw \
@@ -104,10 +114,10 @@ docker run -d --name lex4-qwen4 --gpus all --ipc=host --network=host \
 
 ### 3b. Serve (Peak `SparkModelBench` Speed — Optional `RadixArk/Qwen4-35B-A3B-Dflash2` Drafter)
 
-Download `RadixArk/Qwen4-35B-A3B-Dflash2` separately (`hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2`), add `-e LEX4_DFLASH_HOT_VOCAB=49152 -e LEX4_ADAPT_GEAR=1 -e LEX4_ADAPT_LOW=2 -e LEX4_ADAPT_HIGH=7 -e LEX4_ADAPT_WINDOW=12 -e LEX4_ADAPT_DOWN_RATIO=0.20 -e LEX4_ADAPT_DOWN_INSTANT=0.12 -e LEX4_ADAPT_CONFIRM_DOWN=2 -e LEX4_ADAPT_UP_RATIO=0.82 -e LEX4_ADAPT_UP_INSTANT=0.82 -e LEX4_ADAPT_CONFIRM_UP=2`, and pass:
+Download `RadixArk/Qwen4-35B-A3B-Dflash2` separately (`hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2`), add `-e LEX4_DFLASH_HOT_VOCAB=49152 -e LEX4_ADAPT_GEAR=1 -e LEX4_ADAPT_LOW=2 -e LEX4_ADAPT_HIGH=7 -e LEX4_ADAPT_WINDOW=12 -e LEX4_ADAPT_DOWN_RATIO=0.14 -e LEX4_ADAPT_DOWN_INSTANT=0.10 -e LEX4_ADAPT_CONFIRM_DOWN=2 -e LEX4_ADAPT_UP_RATIO=0.72 -e LEX4_ADAPT_UP_INSTANT=0.78 -e LEX4_ADAPT_CONFIRM_UP=2`, and pass:
 
 ```bash
---speculative-config '{"method":"dflash","model":"/models/Qwen4-35B-A3B-Dflash2","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,4,3],[5,8,3],[9,1024,1]]}'
+--speculative-config '{"method":"dflash","model":"/models/Qwen4-35B-A3B-Dflash2","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,1,7],[2,2,5],[3,8,3],[9,12,2],[13,1024,1]]}'
 ```
 
 ---

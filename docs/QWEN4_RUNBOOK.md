@@ -4,7 +4,7 @@ Step-by-step recipe to calibrate, encode (`4.00 bpw` uniform or `4.25 bpw` conve
 
 > **Verified `Lex4 v3` (`4.25 bpw` convex RD `trellis_l14_v3`) Results on `1× DGX Spark`:**
 > - **Full-vocab FP64 KL vs. BF16 gold (`98,256` tokens, 5 domains):** **`26.93 mnat`** overall (`10.09` code / `12.55` math / `23.40` prose / `25.89` chat-tools / `44.83` WT2), **`94.39%` Top-1**, **`99.85%` Top-5**, **`-0.02%` ΔPPL**.
-> - **Official 7-lane `SparkModelBench`:** **`92.2 / 100.0` (`#1 vLLM · #1 Staggered C4 · #2 / 26 overall`)** — `10/12` Quality + `15/15` decode gates, `24/24` 2-hop needles, `1.32011 / 0.61274` NLL, `20.61 s` staggered C4 (`1.43 s` max gap), `5,928 tok/s` cold prefill, `149.2 / 90.7 / 267.2 tok/s` decode, `364.1` (peak `412.0`) C8 concurrency.
+> - **Official 7-lane `SparkModelBench` (`mma_v16`):** **`93.5 / 100.0` (`#1 / 32 on 1× DGX Spark · #1 overall · #1 Staggered C4 · #1 vLLM`)** — `10/12` Quality (`214.4 s`) + `15/15` decode gates, `24/24` 2-hop needles (`122.6 s`), `1.31872 / 0.61131` NLL (`0.91888` overall), **`18.56 s`** staggered C4 (`1.20 s` max gap), **`7,088 tok/s`** cold prefill (32K; `6,428` @ 262K), **`159.0 / 91.3 / 277.4 tok/s`** decode, **`406.1`** (peak `416.1`) C8 concurrency.
 > - See [model_card/Qwen4-35B-A3B-LEX4-v3-4.25bpw.README.md](../model_card/Qwen4-35B-A3B-LEX4-v3-4.25bpw.README.md) for the exact v3 serving flags (native MTP and optional DFlash2).
 
 ---

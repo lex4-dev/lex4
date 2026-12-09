@@ -2277,7 +2277,12 @@ v43_trellis_unique_decode_gemm_kernel(
                     if constexpr (SCALE_OUT) val *= sorted_w[m0 + m];
                     if constexpr (REDUCE_TOK) {
                         int tok = sorted_tok[m0 + m];
-                        atomicAdd(reinterpret_cast<float*>(out_ptr) + (int64_t)tok * N + gn, val);
+                        float* dst_f32 = reinterpret_cast<float*>(out_ptr) + (int64_t)tok * N + gn;
+#if __CUDA_ARCH__ >= 900
+                        asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;\n" :: "l"(dst_f32), "f"(val));
+#else
+                        atomicAdd(dst_f32, val);
+#endif
                     } else if constexpr (SPLIT_K > 1) {
                         __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(out_ptr) + (int64_t)pid_k * M_tot_stride * N;
                         dst[(int64_t)(m0 + m) * N + gn] = __float2bfloat16(val);
@@ -2991,7 +2996,12 @@ v44_trellis_v3_unique_decode_gemm_kernel(
                     if constexpr (SCALE_OUT) val *= sorted_w[m0 + m];
                     if constexpr (REDUCE_TOK) {
                         int tok = sorted_tok[m0 + m];
-                        atomicAdd(reinterpret_cast<float*>(out_ptr) + (int64_t)tok * N + gn, val);
+                        float* dst_f32 = reinterpret_cast<float*>(out_ptr) + (int64_t)tok * N + gn;
+#if __CUDA_ARCH__ >= 900
+                        asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;\n" :: "l"(dst_f32), "f"(val));
+#else
+                        atomicAdd(dst_f32, val);
+#endif
                     } else if constexpr (SPLIT_K > 1) {
                         __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(out_ptr) + (int64_t)pid_k * M_tot_stride * N;
                         dst[(int64_t)(m0 + m) * N + gn] = __float2bfloat16(val);
@@ -3422,6 +3432,396 @@ void v44_trellis_v3_fp8_mma_forward(
 
 namespace {
 
+__device__ __forceinline__ void v45_red_add_bf16x2(__nv_bfloat162* addr, __nv_bfloat162 val) {
+#if __CUDA_ARCH__ >= 900
+    uint32_t v = *reinterpret_cast<const uint32_t*>(&val);
+    asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;\n" :: "l"(addr), "r"(v));
+#else
+    atomicAdd(addr, val);
+#endif
+}
+
+template <int TIER, bool GATHER_A, bool SCALE_OUT, bool RED_BF16>
+__global__ void __launch_bounds__(256, 2)
+v45_trellis_v3_fp8_mma_128_kernel(
+    const uint8_t*  __restrict__ a_ptr,
+    const float*    __restrict__ a_scale_ptr,
+    const uint64_t* __restrict__ p0_ptr,
+    const __half*   __restrict__ w_scale_ptr,
+    const uint8_t*  __restrict__ g_lut_u8,
+    const int32_t*  __restrict__ task_e_ptr,
+    const int32_t*  __restrict__ task_m0_ptr,
+    const int32_t*  __restrict__ task_mlen_ptr,
+    const int32_t*  __restrict__ num_tasks_ptr,
+    const int32_t*  __restrict__ gather_idx_ptr,
+    const float*    __restrict__ out_w_ptr,
+    __nv_bfloat16*  __restrict__ out_ptr,
+    int N, int K, float g_scale)
+{
+    const int pid_t = static_cast<int>(blockIdx.y);
+    if (num_tasks_ptr != nullptr && pid_t >= num_tasks_ptr[0]) return;
+    constexpr int BM = 128, BN = 128, WARPS_M = 2, WARPS_N = 4;
+    constexpr int WM = 4, WN = 4;
+    constexpr int A_STRIDE = 80;
+    constexpr int B_STRIDE = 36;
+    constexpr int B_STEP = 4 + TIER;
+    constexpr int W64 = B_STEP;
+    constexpr int W32 = 2 * W64;
+    constexpr int J0_HALF0 = B_STEP >> 1;
+    constexpr int NJ_HALF0 = W64 - J0_HALF0;
+    constexpr int NJ_HALF1 = (B_STEP >> 1) + 1;
+    constexpr uint32_t MULT = 0xD1342543u;
+
+    const int tid_all = threadIdx.x;
+    const int warp_id = tid_all >> 5;
+    const int lane    = tid_all & 31;
+    const int group   = lane >> 2;
+    const int tid4    = lane & 3;
+    const int warp_m  = warp_id / WARPS_N;
+    const int warp_n  = warp_id % WARPS_N;
+
+    const int e_id = task_e_ptr[pid_t];
+    const int m0   = task_m0_ptr[pid_t];
+    const int mlen = task_mlen_ptr[pid_t];
+    const int n0   = static_cast<int>(blockIdx.x) * BN;
+    const int K128 = K >> 7;
+
+    __shared__ uint8_t  smem_glut[256];
+    __shared__ int32_t  smem_tok[BM];
+    __shared__ alignas(16) uint8_t  smem_A[2][BM][A_STRIDE];
+    __shared__ alignas(16) uint32_t smem_B_fp8[BN][B_STRIDE];
+
+    smem_glut[tid_all] = g_lut_u8[tid_all];
+    if (tid_all < BM) {
+        smem_tok[tid_all] = (tid_all < mlen)
+            ? ((GATHER_A || RED_BF16) ? gather_idx_ptr[m0 + tid_all] : (m0 + tid_all))
+            : -1;
+    }
+    __syncthreads();
+
+    const uint64_t* p0_base = p0_ptr + (int64_t)e_id * K128 * W64 * N;
+    const int b_col = tid_all & 127;
+    const int b_half = tid_all >> 7;
+    const int b_gn = n0 + b_col;
+
+    auto load_A = [&](int k64, int buf_a) {
+        const int k_byte_off = k64 << 6;
+        #pragma unroll
+        for (int step = 0; step < 2; ++step) {
+            int idx = tid_all + step * 256;
+            int r = idx >> 2;
+            int c16 = idx & 3;
+            int tok = smem_tok[r];
+            uint8_t* dst = &smem_A[buf_a][r][c16 << 4];
+            if (tok >= 0) {
+                int src_row = GATHER_A ? tok : (m0 + r);
+                cp_async_16b(dst, a_ptr + (int64_t)src_row * K + k_byte_off + (c16 << 4));
+            } else {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+            }
+        }
+    };
+
+    auto prefetch_B_regs = [&](int k128, uint64_t rq[6]) {
+        const uint64_t* pk = p0_base + (int64_t)k128 * W64 * N + b_gn;
+        if (b_gn < N) {
+            if (b_half == 0) {
+                #pragma unroll
+                for (int i = 0; i < NJ_HALF0; ++i) rq[i] = __ldg(pk + (int64_t)(J0_HALF0 + i) * N);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < NJ_HALF1; ++i) rq[i] = __ldg(pk + (int64_t)i * N);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 6; ++i) rq[i] = 0ull;
+        }
+    };
+
+    auto decode_B_to_smem = [&](const uint64_t rq[6]) {
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(rq);
+        if (b_half == 0) {
+            constexpr int BASE_WI = J0_HALF0 * 2;
+            #pragma unroll
+            for (int q = 0; q < 16; ++q) {
+                int t0 = q * 2;
+                int bo0 = (63 - t0) * B_STEP;
+                int wi0 = bo0 >> 5;
+                int sh0 = bo0 & 31;
+                uint32_t wl0 = w32[wi0 - BASE_WI];
+                uint32_t wh0 = (wi0 + 1 < W32) ? w32[wi0 + 1 - BASE_WI] : 0u;
+                uint32_t u0 = (__funnelshift_r(wl0, wh0, sh0) & 0x3FFFu) * MULT + 0x9E3779B1u;
+                uint32_t p0_v = static_cast<uint32_t>(smem_glut[u0 >> 24]) | (static_cast<uint32_t>(smem_glut[(u0 >> 16) & 0xFFu]) << 8);
+
+                int bo1 = (62 - t0) * B_STEP;
+                int wi1 = bo1 >> 5;
+                int sh1 = bo1 & 31;
+                uint32_t wl1 = w32[wi1 - BASE_WI];
+                uint32_t wh1 = (wi1 + 1 < W32) ? w32[wi1 + 1 - BASE_WI] : 0u;
+                uint32_t u1 = (__funnelshift_r(wl1, wh1, sh1) & 0x3FFFu) * MULT + 0x9E3779B1u;
+                uint32_t p1_v = static_cast<uint32_t>(smem_glut[u1 >> 24]) | (static_cast<uint32_t>(smem_glut[(u1 >> 16) & 0xFFu]) << 8);
+
+                smem_B_fp8[b_col][q] = p0_v | (p1_v << 16);
+            }
+        } else {
+            #pragma unroll
+            for (int q = 0; q < 16; ++q) {
+                int t0 = 32 + q * 2;
+                int bo0 = (63 - t0) * B_STEP;
+                int wi0 = bo0 >> 5;
+                int sh0 = bo0 & 31;
+                uint32_t wl0 = w32[wi0];
+                uint32_t wh0 = (wi0 + 1 < W32) ? w32[wi0 + 1] : 0u;
+                uint32_t u0 = (__funnelshift_r(wl0, wh0, sh0) & 0x3FFFu) * MULT + 0x9E3779B1u;
+                uint32_t p0_v = static_cast<uint32_t>(smem_glut[u0 >> 24]) | (static_cast<uint32_t>(smem_glut[(u0 >> 16) & 0xFFu]) << 8);
+
+                int bo1 = (62 - t0) * B_STEP;
+                int wi1 = bo1 >> 5;
+                int sh1 = bo1 & 31;
+                uint32_t wl1 = w32[wi1];
+                uint32_t wh1 = (wi1 + 1 < W32) ? w32[wi1 + 1] : 0u;
+                uint32_t u1 = (__funnelshift_r(wl1, wh1, sh1) & 0x3FFFu) * MULT + 0x9E3779B1u;
+                uint32_t p1_v = static_cast<uint32_t>(smem_glut[u1 >> 24]) | (static_cast<uint32_t>(smem_glut[(u1 >> 16) & 0xFFu]) << 8);
+
+                smem_B_fp8[b_col][16 + q] = p0_v | (p1_v << 16);
+            }
+        }
+    };
+
+    float acc[WM][WN][4];
+    #pragma unroll
+    for (int wm = 0; wm < WM; ++wm)
+        #pragma unroll
+        for (int wn = 0; wn < WN; ++wn)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) acc[wm][wn][j] = 0.0f;
+
+    uint64_t rq_cur[6], rq_nxt[6];
+    load_A(0, 0);
+    cp_async_commit();
+    prefetch_B_regs(0, rq_cur);
+
+    for (int k128 = 0; k128 < K128; ++k128) {
+        decode_B_to_smem(rq_cur);
+        load_A((k128 << 1) + 1, 1);
+        cp_async_commit();
+        if (k128 + 1 < K128) prefetch_B_regs(k128 + 1, rq_nxt);
+        cp_async_wait<1>();
+        __syncthreads();
+
+        #pragma unroll
+        for (int k_step = 0; k_step < 2; ++k_step) {
+            const int k_off_b = k_step << 5;
+            const int q_base = k_step << 3;
+            uint32_t a_reg[WM][4];
+            #pragma unroll
+            for (int wm = 0; wm < WM; ++wm) {
+                int r0 = warp_m * 64 + wm * 16 + group;
+                int c0 = k_off_b + (tid4 << 2);
+                a_reg[wm][0] = *reinterpret_cast<const uint32_t*>(&smem_A[0][r0][c0]);
+                a_reg[wm][1] = *reinterpret_cast<const uint32_t*>(&smem_A[0][r0 + 8][c0]);
+                a_reg[wm][2] = *reinterpret_cast<const uint32_t*>(&smem_A[0][r0][c0 + 16]);
+                a_reg[wm][3] = *reinterpret_cast<const uint32_t*>(&smem_A[0][r0 + 8][c0 + 16]);
+            }
+            uint32_t b_reg[WN][2];
+            #pragma unroll
+            for (int wn = 0; wn < WN; ++wn) {
+                int rn = warp_n * 32 + wn * 8 + group;
+                b_reg[wn][0] = smem_B_fp8[rn][q_base + tid4];
+                b_reg[wn][1] = smem_B_fp8[rn][q_base + 4 + tid4];
+            }
+            #pragma unroll
+            for (int wm = 0; wm < WM; ++wm) {
+                #pragma unroll
+                for (int wn = 0; wn < WN; ++wn) {
+                    mma_m16n8k32_fp8(
+                        acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3],
+                        a_reg[wm][0], a_reg[wm][1], a_reg[wm][2], a_reg[wm][3],
+                        b_reg[wn][0], b_reg[wn][1]);
+                }
+            }
+        }
+        cp_async_wait<0>();
+        __syncthreads();
+        if (k128 + 1 < K128) {
+            load_A((k128 + 1) << 1, 0);
+            cp_async_commit();
+        }
+
+        #pragma unroll
+        for (int k_step = 0; k_step < 2; ++k_step) {
+            const int k_off_b = k_step << 5;
+            const int q_base = 16 + (k_step << 3);
+            uint32_t a_reg[WM][4];
+            #pragma unroll
+            for (int wm = 0; wm < WM; ++wm) {
+                int r0 = warp_m * 64 + wm * 16 + group;
+                int c0 = k_off_b + (tid4 << 2);
+                a_reg[wm][0] = *reinterpret_cast<const uint32_t*>(&smem_A[1][r0][c0]);
+                a_reg[wm][1] = *reinterpret_cast<const uint32_t*>(&smem_A[1][r0 + 8][c0]);
+                a_reg[wm][2] = *reinterpret_cast<const uint32_t*>(&smem_A[1][r0][c0 + 16]);
+                a_reg[wm][3] = *reinterpret_cast<const uint32_t*>(&smem_A[1][r0 + 8][c0 + 16]);
+            }
+            uint32_t b_reg[WN][2];
+            #pragma unroll
+            for (int wn = 0; wn < WN; ++wn) {
+                int rn = warp_n * 32 + wn * 8 + group;
+                b_reg[wn][0] = smem_B_fp8[rn][q_base + tid4];
+                b_reg[wn][1] = smem_B_fp8[rn][q_base + 4 + tid4];
+            }
+            #pragma unroll
+            for (int wm = 0; wm < WM; ++wm) {
+                #pragma unroll
+                for (int wn = 0; wn < WN; ++wn) {
+                    mma_m16n8k32_fp8(
+                        acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3],
+                        a_reg[wm][0], a_reg[wm][1], a_reg[wm][2], a_reg[wm][3],
+                        b_reg[wn][0], b_reg[wn][1]);
+                }
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) rq_cur[i] = rq_nxt[i];
+    }
+
+    float (*smem_ep)[16][128] = reinterpret_cast<float (*)[16][128]>(smem_A);
+    const __half* wh = w_scale_ptr + (int64_t)e_id * N;
+    float ws0_ep[WN], ws1_ep[WN];
+    #pragma unroll
+    for (int wn = 0; wn < WN; ++wn) {
+        int gc0 = n0 + warp_n * 32 + wn * 8 + (tid4 << 1);
+        ws0_ep[wn] = (gc0 + 1 < N) ? __half2float(wh[gc0]) : 0.0f;
+        ws1_ep[wn] = (gc0 + 1 < N) ? __half2float(wh[gc0 + 1]) : 0.0f;
+    }
+
+    #pragma unroll
+    for (int wm = 0; wm < WM; ++wm) {
+        int r_base = warp_m * 64 + wm * 16;
+        int r0 = r_base + group;
+        int r1 = r0 + 8;
+        float ow0 = ((SCALE_OUT && r0 < mlen) ? out_w_ptr[m0 + r0] : 1.0f) * g_scale;
+        float ow1 = ((SCALE_OUT && r1 < mlen) ? out_w_ptr[m0 + r1] : 1.0f) * g_scale;
+        if (r0 < mlen) {
+            int srow = GATHER_A ? smem_tok[r0] : (m0 + r0);
+            if (srow >= 0) ow0 *= a_scale_ptr[srow];
+        }
+        if (r1 < mlen) {
+            int srow = GATHER_A ? smem_tok[r1] : (m0 + r1);
+            if (srow >= 0) ow1 *= a_scale_ptr[srow];
+        }
+        #pragma unroll
+        for (int wn = 0; wn < WN; ++wn) {
+            int lc = warp_n * 32 + wn * 8 + (tid4 << 1);
+            smem_ep[warp_m][group][lc]         = acc[wm][wn][0] * ow0 * ws0_ep[wn];
+            smem_ep[warp_m][group][lc + 1]     = acc[wm][wn][1] * ow0 * ws1_ep[wn];
+            smem_ep[warp_m][group + 8][lc]     = acc[wm][wn][2] * ow1 * ws0_ep[wn];
+            smem_ep[warp_m][group + 8][lc + 1] = acc[wm][wn][3] * ow1 * ws1_ep[wn];
+        }
+        __syncthreads();
+        if constexpr (!RED_BF16) {
+            int c4 = lane << 2;
+            if (n0 + c4 + 3 < N) {
+                #pragma unroll
+                for (int lr = 0; lr < 4; ++lr) {
+                    int row_l = warp_n * 4 + lr;
+                    int gr = r_base + row_l;
+                    if (gr < mlen) {
+                        __nv_bfloat162 p0 = __floats2bfloat162_rn(smem_ep[warp_m][row_l][c4],     smem_ep[warp_m][row_l][c4 + 1]);
+                        __nv_bfloat162 p1 = __floats2bfloat162_rn(smem_ep[warp_m][row_l][c4 + 2], smem_ep[warp_m][row_l][c4 + 3]);
+                        uint2 pack;
+                        pack.x = *reinterpret_cast<const uint32_t*>(&p0);
+                        pack.y = *reinterpret_cast<const uint32_t*>(&p1);
+                        *reinterpret_cast<uint2*>(&out_ptr[(int64_t)(m0 + gr) * N + n0 + c4]) = pack;
+                    }
+                }
+            }
+        } else {
+            int half_w = warp_n >> 1;
+            int col2 = ((warp_n & 1) * 32 + lane) << 1;
+            int gcol = n0 + col2;
+            if (gcol + 1 < N) {
+                #pragma unroll
+                for (int lr = 0; lr < 8; ++lr) {
+                    int row_l = half_w * 8 + lr;
+                    int gr = r_base + row_l;
+                    if (gr < mlen) {
+                        int tok = smem_tok[gr];
+                        if (tok >= 0) {
+                            __nv_bfloat162 v = __floats2bfloat162_rn(smem_ep[warp_m][row_l][col2], smem_ep[warp_m][row_l][col2 + 1]);
+                            v45_red_add_bf16x2(reinterpret_cast<__nv_bfloat162*>(out_ptr + (int64_t)tok * N + gcol), v);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int TIER>
+void dispatch_v45_trellis_v3_fp8_mma(
+    const torch::Tensor& a_fp8, const torch::Tensor& a_sc,
+    const torch::Tensor& p0, const torch::Tensor& w_sc, const torch::Tensor& g_lut_u8,
+    const torch::Tensor& te, const torch::Tensor& tm0, const torch::Tensor& tml,
+    const torch::Tensor& ntasks, const torch::Tensor& gidx, const torch::Tensor& ow,
+    torch::Tensor& out, int N, int K, int max_grid_x, float gs,
+    bool gather_a, bool scale_out, bool red_bf16)
+{
+    int gx = (max_grid_x > 0) ? max_grid_x : static_cast<int>(te.size(0));
+    if (gx <= 0) return;
+    auto stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid((N + 127) / 128, gx);
+    const uint8_t*  ap  = reinterpret_cast<const uint8_t*>(a_fp8.data_ptr());
+    const float*    asp = a_sc.data_ptr<float>();
+    const uint64_t* p0p = reinterpret_cast<const uint64_t*>(p0.data_ptr());
+    const __half*   wsp = reinterpret_cast<const __half*>(w_sc.data_ptr());
+    const uint8_t*  glp = reinterpret_cast<const uint8_t*>(g_lut_u8.data_ptr());
+    const int32_t*  tep = te.data_ptr<int32_t>();
+    const int32_t*  m0p = tm0.data_ptr<int32_t>();
+    const int32_t*  mlp = tml.data_ptr<int32_t>();
+    const int32_t*  ntp = (ntasks.numel() > 0) ? ntasks.data_ptr<int32_t>() : nullptr;
+    const int32_t*  gip = (gather_a || red_bf16) ? gidx.data_ptr<int32_t>() : nullptr;
+    const float*    owp = scale_out ? ow.data_ptr<float>() : nullptr;
+    __nv_bfloat16*  op  = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+
+    if (gather_a && !scale_out && !red_bf16) {
+        v45_trellis_v3_fp8_mma_128_kernel<TIER, true, false, false><<<grid, 256, 0, stream>>>(
+            ap, asp, p0p, wsp, glp, tep, m0p, mlp, ntp, gip, owp, op, N, K, gs);
+    } else if (!gather_a && scale_out && !red_bf16) {
+        v45_trellis_v3_fp8_mma_128_kernel<TIER, false, true, false><<<grid, 256, 0, stream>>>(
+            ap, asp, p0p, wsp, glp, tep, m0p, mlp, ntp, gip, owp, op, N, K, gs);
+    } else if (!gather_a && scale_out && red_bf16) {
+        v45_trellis_v3_fp8_mma_128_kernel<TIER, false, true, true><<<grid, 256, 0, stream>>>(
+            ap, asp, p0p, wsp, glp, tep, m0p, mlp, ntp, gip, owp, op, N, K, gs);
+    } else {
+        TORCH_CHECK(false, "Unsupported v45 trellis v3 fp8 mma flags");
+    }
+}
+
+} // namespace
+
+void v45_trellis_v3_fp8_mma_forward(
+    torch::Tensor a_fp8, torch::Tensor a_sc,
+    torch::Tensor p0, torch::Tensor w_sc, torch::Tensor g_lut_u8,
+    torch::Tensor te, torch::Tensor tm0, torch::Tensor tml,
+    torch::Tensor ntasks, torch::Tensor gidx, torch::Tensor ow,
+    torch::Tensor out, int tier, int N, int K, int max_grid_x, double g_scale,
+    bool gather_a, bool scale_out, bool red_bf16)
+{
+    float gs = static_cast<float>(g_scale);
+    if (tier == 0)      dispatch_v45_trellis_v3_fp8_mma<0>(a_fp8,a_sc,p0,w_sc,g_lut_u8,te,tm0,tml,ntasks,gidx,ow,out,N,K,max_grid_x,gs,gather_a,scale_out,red_bf16);
+    else if (tier == 1) dispatch_v45_trellis_v3_fp8_mma<1>(a_fp8,a_sc,p0,w_sc,g_lut_u8,te,tm0,tml,ntasks,gidx,ow,out,N,K,max_grid_x,gs,gather_a,scale_out,red_bf16);
+    else if (tier == 2) dispatch_v45_trellis_v3_fp8_mma<2>(a_fp8,a_sc,p0,w_sc,g_lut_u8,te,tm0,tml,ntasks,gidx,ow,out,N,K,max_grid_x,gs,gather_a,scale_out,red_bf16);
+    else if (tier == 3) dispatch_v45_trellis_v3_fp8_mma<3>(a_fp8,a_sc,p0,w_sc,g_lut_u8,te,tm0,tml,ntasks,gidx,ow,out,N,K,max_grid_x,gs,gather_a,scale_out,red_bf16);
+    else if (tier == 4) dispatch_v45_trellis_v3_fp8_mma<4>(a_fp8,a_sc,p0,w_sc,g_lut_u8,te,tm0,tml,ntasks,gidx,ow,out,N,K,max_grid_x,gs,gather_a,scale_out,red_bf16);
+    else if (tier == 5) dispatch_v45_trellis_v3_fp8_mma<5>(a_fp8,a_sc,p0,w_sc,g_lut_u8,te,tm0,tml,ntasks,gidx,ow,out,N,K,max_grid_x,gs,gather_a,scale_out,red_bf16);
+    else if (tier == 6) dispatch_v45_trellis_v3_fp8_mma<6>(a_fp8,a_sc,p0,w_sc,g_lut_u8,te,tm0,tml,ntasks,gidx,ow,out,N,K,max_grid_x,gs,gather_a,scale_out,red_bf16);
+    else TORCH_CHECK(false, "Invalid v45 trellis v3 fp8 tier=", tier);
+}
+
+namespace {
+
 template <int M_MAX, int WARPS_PER_ROW, int ROWS_PER_CTA, bool IS_FP8 = false>
 __global__ void __launch_bounds__(WARPS_PER_ROW * ROWS_PER_CTA * 32, (M_MAX >= 16) ? 2 : 4)
 v44_w8a16_gemv_coop_kernel(
@@ -3538,15 +3938,21 @@ __global__ void v44_quant_bf16_to_fp8_row_kernel(
     const __nv_bfloat16* __restrict__ x_ptr,
     uint8_t*             __restrict__ out_fp8,
     float*               __restrict__ out_sc,
-    int K)
+    int M_real, int K)
 {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
+    const int K8 = K >> 3;
+    uint2* o_row = reinterpret_cast<uint2*>(out_fp8 + (int64_t)row * K);
+    if (row >= M_real) {
+        if (tid == 0) out_sc[row] = 1.0f;
+        uint2 z = make_uint2(0, 0);
+        for (int k8 = tid; k8 < K8; k8 += 256) o_row[k8] = z;
+        return;
+    }
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int K8 = K >> 3;
     const uint4* x_row = reinterpret_cast<const uint4*>(x_ptr + (int64_t)row * K);
-    uint2* o_row = reinterpret_cast<uint2*>(out_fp8 + (int64_t)row * K);
 
     float amax = 0.0f;
     for (int k8 = tid; k8 < K8; k8 += 256) {
@@ -3825,14 +4231,15 @@ void v44_fp8_gemv_coop(torch::Tensor x, torch::Tensor w_fp8, torch::Tensor w_sc,
 
 void v44_quant_bf16_to_fp8_row(torch::Tensor x, torch::Tensor out_fp8, torch::Tensor out_sc) {
     int M = static_cast<int>(x.size(0));
+    int M_pad = static_cast<int>(out_fp8.size(0));
     int K = static_cast<int>(x.size(1));
-    if (M <= 0) return;
-    TORCH_CHECK(K % 8 == 0, "v44_quant_bf16_to_fp8_row requires K % 8 == 0, got ", K);
+    if (M_pad <= 0) return;
+    TORCH_CHECK(K % 8 == 0 && M_pad >= M, "v44_quant_bf16_to_fp8_row bad shape M=", M, " M_pad=", M_pad, " K=", K);
     auto stream = at::cuda::getCurrentCUDAStream();
-    v44_quant_bf16_to_fp8_row_kernel<<<M, 256, 0, stream>>>(
+    v44_quant_bf16_to_fp8_row_kernel<<<M_pad, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
         reinterpret_cast<uint8_t*>(out_fp8.data_ptr()),
-        out_sc.data_ptr<float>(), K);
+        out_sc.data_ptr<float>(), M, K);
 }
 
 void v44_quant_bf16_to_i8_row(torch::Tensor x, torch::Tensor out_i8, torch::Tensor out_sc) {
@@ -3887,6 +4294,129 @@ void v44_w8a16_dequant_bf16(torch::Tensor w_i8, torch::Tensor w_sc, torch::Tenso
     v44_w8a16_dequant_bf16_kernel<<<blocks, 256, 0, stream>>>(
         w_i8.data_ptr<int8_t>(), w_sc.data_ptr<float>(),
         reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr()), N, K16);
+}
+
+namespace {
+
+template <int M_MAX>
+__global__ void __launch_bounds__(256, 4)
+v45_hc_up_gate_mix_i8_kernel(
+    const __nv_bfloat16* __restrict__ lr_ptr,
+    const __nv_bfloat16* __restrict__ xn_ptr,
+    const int8_t*        __restrict__ w_i8,
+    const float*         __restrict__ w_sc,
+    __nv_bfloat16*       __restrict__ out_ptr,
+    int M, int H)
+{
+    const int tid    = threadIdx.x;
+    const int hw     = tid >> 4;    // 0..15: 4 hidden positions x 4 streams
+    const int k16    = tid & 15;    // 0..15 -> 16 bytes of K=256
+    const int h_loc  = hw >> 2;     // 0..3
+    const int s      = hw & 3;      // 0..3
+    const int h      = blockIdx.x * 4 + h_loc;
+    const int m_base = blockIdx.y * M_MAX;
+    const int m_rem  = min(M_MAX, M - m_base);
+
+    __shared__ __nv_bfloat16 smem_lr[M_MAX][256];
+    const int total_u4 = m_rem * 32;
+    for (int idx = tid; idx < total_u4; idx += 256) {
+        int lm = idx >> 5;
+        int c8 = (idx & 31) << 3;
+        *reinterpret_cast<uint4*>(&smem_lr[lm][c8]) =
+            *reinterpret_cast<const uint4*>(lr_ptr + (int64_t)(m_base + lm) * 256 + c8);
+    }
+    __syncthreads();
+
+    const int row_n = s * H + h;
+    float acc[M_MAX];
+    #pragma unroll
+    for (int m = 0; m < M_MAX; ++m) acc[m] = 0.0f;
+
+    if (h < H && m_rem > 0) {
+        uint4 wv = __ldcs(reinterpret_cast<const uint4*>(w_i8 + (int64_t)row_n * 256) + k16);
+        const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+        float fw[16];
+        #pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            uint32_t u = words[wi];
+            fw[wi * 4 + 0] = static_cast<float>(static_cast<int8_t>(u & 0xFFu));
+            fw[wi * 4 + 1] = static_cast<float>(static_cast<int8_t>((u >> 8) & 0xFFu));
+            fw[wi * 4 + 2] = static_cast<float>(static_cast<int8_t>((u >> 16) & 0xFFu));
+            fw[wi * 4 + 3] = static_cast<float>(static_cast<int8_t>((u >> 24) & 0xFFu));
+        }
+        const int col0 = k16 << 4;
+        #pragma unroll
+        for (int m = 0; m < M_MAX; ++m) {
+            if (m < m_rem) {
+                uint4 x0 = *reinterpret_cast<const uint4*>(&smem_lr[m][col0]);
+                uint4 x1 = *reinterpret_cast<const uint4*>(&smem_lr[m][col0 + 8]);
+                const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                float a = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 f0 = __bfloat1622float2(b0[j]);
+                    float2 f1 = __bfloat1622float2(b1[j]);
+                    a = fmaf(fw[j * 2],         f0.x, a);
+                    a = fmaf(fw[j * 2 + 1],     f0.y, a);
+                    a = fmaf(fw[8 + j * 2],     f1.x, a);
+                    a = fmaf(fw[8 + j * 2 + 1], f1.y, a);
+                }
+                acc[m] = a;
+            }
+        }
+    }
+
+    __shared__ float smem_part[4][4][M_MAX];
+    float sc = (h < H) ? w_sc[row_n] : 0.0f;
+    #pragma unroll
+    for (int m = 0; m < M_MAX; ++m) {
+        float v = acc[m];
+        #pragma unroll
+        for (int off = 8; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        if (k16 == 0 && h < H && m < m_rem) {
+            float g = 1.0f / (1.0f + __expf(-(v * sc)));
+            float xval = __bfloat162float(xn_ptr[(int64_t)(m_base + m) * (4 * H) + row_n]);
+            smem_part[h_loc][s][m] = g * xval;
+        }
+    }
+    __syncthreads();
+    if (s == 0 && h < H && k16 < m_rem) {
+        float mean = (smem_part[h_loc][0][k16] + smem_part[h_loc][1][k16]
+                    + smem_part[h_loc][2][k16] + smem_part[h_loc][3][k16]) * 0.25f;
+        out_ptr[(int64_t)(m_base + k16) * H + h] = __float2bfloat16(mean);
+    }
+}
+
+} // namespace
+
+void v45_hc_up_gate_mix_i8(
+    torch::Tensor lr, torch::Tensor xn, torch::Tensor w_i8, torch::Tensor w_sc, torch::Tensor out)
+{
+    int M = static_cast<int>(lr.size(0));
+    int K = static_cast<int>(lr.size(1));
+    int H = static_cast<int>(out.size(1));
+    if (M <= 0 || H <= 0) return;
+    TORCH_CHECK(K == 256 && w_i8.size(0) == 4 * H && w_i8.size(1) == 256,
+                "v45_hc_up_gate_mix_i8 expects K=256 and N=4*H");
+    auto stream = at::cuda::getCurrentCUDAStream();
+    int gx = (H + 3) / 4;
+    const __nv_bfloat16* lrp = reinterpret_cast<const __nv_bfloat16*>(lr.data_ptr());
+    const __nv_bfloat16* xnp = reinterpret_cast<const __nv_bfloat16*>(xn.data_ptr());
+    const int8_t* wip        = w_i8.data_ptr<int8_t>();
+    const float* scp         = w_sc.data_ptr<float>();
+    __nv_bfloat16* op        = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+    if (M == 1) {
+        v45_hc_up_gate_mix_i8_kernel<1><<<dim3(gx, 1), 256, 0, stream>>>(lrp, xnp, wip, scp, op, M, H);
+    } else if (M <= 2) {
+        v45_hc_up_gate_mix_i8_kernel<2><<<dim3(gx, 1), 256, 0, stream>>>(lrp, xnp, wip, scp, op, M, H);
+    } else if (M <= 4) {
+        v45_hc_up_gate_mix_i8_kernel<4><<<dim3(gx, 1), 256, 0, stream>>>(lrp, xnp, wip, scp, op, M, H);
+    } else if (M <= 8) {
+        v45_hc_up_gate_mix_i8_kernel<8><<<dim3(gx, 1), 256, 0, stream>>>(lrp, xnp, wip, scp, op, M, H);
+    } else {
+        v45_hc_up_gate_mix_i8_kernel<16><<<dim3(gx, (M + 15) / 16), 256, 0, stream>>>(lrp, xnp, wip, scp, op, M, H);
+    }
 }
 """
 
@@ -4028,6 +4558,14 @@ void v44_trellis_v3_fp8_mma_forward(
     torch::Tensor out, int tier, int N, int K, int bm, int max_grid_x, double g_scale,
     bool gather_a, bool scale_out, bool is_moe);
 
+void v45_trellis_v3_fp8_mma_forward(
+    torch::Tensor a_fp8, torch::Tensor a_sc,
+    torch::Tensor p0, torch::Tensor w_sc, torch::Tensor g_lut_u8,
+    torch::Tensor te, torch::Tensor tm0, torch::Tensor tml,
+    torch::Tensor ntasks, torch::Tensor gidx, torch::Tensor ow,
+    torch::Tensor out, int tier, int N, int K, int max_grid_x, double g_scale,
+    bool gather_a, bool scale_out, bool red_bf16);
+
 void v44_build_tier_tasks_inv(
     torch::Tensor topk_ids, torch::Tensor topk_w,
     torch::Tensor e_to_tier_fc1, torch::Tensor e_to_loc_fc1,
@@ -4052,6 +4590,9 @@ void v44_i32_scale_to_bf16(torch::Tensor in_i32, torch::Tensor x_sc, torch::Tens
 void v44_gather_reduce_bf16(torch::Tensor fc2_out, torch::Tensor inv_pos, torch::Tensor out_bf16, int top_k);
 
 void v44_w8a16_dequant_bf16(torch::Tensor w_i8, torch::Tensor w_sc, torch::Tensor out_bf16);
+
+void v45_hc_up_gate_mix_i8(
+    torch::Tensor lr, torch::Tensor xn, torch::Tensor w_i8, torch::Tensor w_sc, torch::Tensor out);
 """
 
 
@@ -4067,10 +4608,10 @@ def get_blackwell_mma_ext():
         or os.environ.get("TORCH_EXTENSIONS_DIR")
         or "/tmp/lex4_ext"
     )
-    build_dir = os.path.join(base_dir, "mma_v14")
+    build_dir = os.path.join(base_dir, "mma_v16")
     os.makedirs(build_dir, exist_ok=True)
     return load_inline(
-        name="lexicon_v4_blackwell_mma_v14",
+        name="lexicon_v4_blackwell_mma_v16",
         cpp_sources=[_CPP_DECL],
         cuda_sources=[_CUDA_SRC],
         functions=[
@@ -4082,10 +4623,11 @@ def get_blackwell_mma_ext():
             "v43_trellis_unique_decode_gemm",
             "v43_fused_route_resident", "v43_sm_copy_batch_u4", "v43_bf16_gemv_coop",
             "v44_trellis_v3_unique_decode_gemm", "v44_trellis_v3_bf16_mma_forward",
-            "v44_trellis_v3_fp8_mma_forward", "v44_build_tier_tasks_inv",
+            "v44_trellis_v3_fp8_mma_forward", "v45_trellis_v3_fp8_mma_forward",
+            "v44_build_tier_tasks_inv",
             "v44_w8a16_gemv_coop", "v44_fp8_gemv_coop",
             "v44_quant_bf16_to_fp8_row", "v44_quant_bf16_to_i8_row", "v44_i32_scale_to_bf16",
-            "v44_gather_reduce_bf16", "v44_w8a16_dequant_bf16",
+            "v44_gather_reduce_bf16", "v44_w8a16_dequant_bf16", "v45_hc_up_gate_mix_i8",
         ],
         extra_cuda_cflags=["-O3", f"-arch={arch}", "--use_fast_math", "-lineinfo"],
         build_directory=build_dir,

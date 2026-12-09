@@ -126,6 +126,7 @@ def w8a16_linear(
     w_bf16: torch.Tensor | None = None,
     w_pf_fp8: torch.Tensor | None = None,
     w_pf_sc_row: torch.Tensor | None = None,
+    pad64_small_m: bool = True,
 ) -> torch.Tensor:
     """INT8 linear forward:
       - M <= gemv_max_m: zero-alloc W8A16 CUDA GEMV (exact BF16 activations, 241-326 GB/s)
@@ -164,14 +165,9 @@ def w8a16_linear(
         return out.view(*orig_shape[:-1], N)
 
     if w_pf_fp8 is not None and w_pf_sc_row is not None:
-        m_pad = (M + 15) & ~15
+        m_pad = 64 if (pad64_small_m and M < 64) else ((M + 15) & ~15)
         x_fp8, x_sc = _get_fp8_act_bufs(m_pad, K, x2.device)
-        if m_pad == M:
-            ext.v44_quant_bf16_to_fp8_row(x2, x_fp8, x_sc)
-        else:
-            ext.v44_quant_bf16_to_fp8_row(x2, x_fp8[:M], x_sc[:M])
-            x_fp8[M:].zero_()
-            x_sc[M:].fill_(1.0)
+        ext.v44_quant_bf16_to_fp8_row(x2, x_fp8, x_sc)
         out = torch._scaled_mm(x_fp8, w_pf_fp8.t(), scale_a=x_sc, scale_b=w_pf_sc_row, out_dtype=torch.bfloat16)
         if m_pad != M:
             out = out[:M]
@@ -208,8 +204,9 @@ def fp8_linear(
     bias: torch.Tensor | None = None,
     *,
     gemv_max_m: int = 32,
+    pad64_small_m: bool = True,
 ) -> torch.Tensor:
-    """FP8 linear: zero-alloc W8A16 FP8 GEMV for M <= gemv_max_m, 200-TFLOPS torch._scaled_mm for prefill."""
+    """FP8 linear: zero-alloc W8A16 FP8 GEMV for small M, fused zero-pad + 200-TFLOPS torch._scaled_mm."""
     orig_shape = x.shape
     K = int(orig_shape[-1])
     M = int(x.numel() // K) if K > 0 else 0
@@ -222,22 +219,20 @@ def fp8_linear(
         x2 = x2.to(torch.bfloat16)
 
     ext = _get_ext()
-    if M <= gemv_max_m and (K & 15) == 0:
+    eff_gemv = max(gemv_max_m, 16) if (pad64_small_m and N <= 2048 and K <= 2048) else gemv_max_m
+
+    if M <= eff_gemv and (K & 15) == 0:
         out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
         ext.v44_fp8_gemv_coop(x2, w_fp8, w_sc, out)
         if bias is not None:
             out.add_(bias)
         return out.view(*orig_shape[:-1], N)
 
-    # Prefill path: dynamic per-row FP8 quant + cuBLASLt FP8 Tensor Core GEMM (200 TFLOPS!)
-    m_pad = (M + 15) & ~15
+    # Fused single-launch zero-pad FP8 row quant + cuBLASLt FP8 Tensor Core GEMM (200 TFLOPS!)
+    # On GB10 SM121a, padding 8<=M<64 to m_pad=64 selects cuBLASLt's fast 64xN tile (1.3-1.8x faster than m_pad=16/32!).
+    m_pad = 64 if (pad64_small_m and M < 64) else ((M + 15) & ~15)
     x_fp8, x_sc = _get_fp8_act_bufs(m_pad, K, x2.device)
-    if m_pad == M:
-        ext.v44_quant_bf16_to_fp8_row(x2, x_fp8, x_sc)
-    else:
-        ext.v44_quant_bf16_to_fp8_row(x2, x_fp8[:M], x_sc[:M])
-        x_fp8[M:].zero_()
-        x_sc[M:].fill_(1.0)
+    ext.v44_quant_bf16_to_fp8_row(x2, x_fp8, x_sc)
     out = torch._scaled_mm(x_fp8, w_fp8.t(), scale_a=x_sc, scale_b=w_sc_row, out_dtype=torch.bfloat16)
     if m_pad != M:
         out = out[:M]
@@ -311,7 +306,7 @@ def _should_quantize_draft_linear(name: str) -> bool:
     ) or name == "fc"
 
 
-def _make_method_classes(gemv_max_m: int, fp8_gemv_max_m: int, int8_mm_max_m: int):
+def _make_method_classes(gemv_max_m: int, fp8_gemv_max_m: int, int8_mm_max_m: int, pad64_small_m: bool = True):
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
@@ -327,12 +322,19 @@ def _make_method_classes(gemv_max_m: int, fp8_gemv_max_m: int, int8_mm_max_m: in
                 w_bf16=getattr(layer, "lex4_w_bf16", None),
                 w_pf_fp8=getattr(layer, "lex4_w_pf_fp8", None),
                 w_pf_sc_row=getattr(layer, "lex4_w_pf_sc_row", None),
+                pad64_small_m=pad64_small_m,
             )
 
     class Lex4FP8LinearMethod(UnquantizedLinearMethod):
         def apply(self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
             return fp8_linear(
-                x, layer.lex4_w_fp8, layer.lex4_w_sc, layer.lex4_w_sc_row, bias=bias, gemv_max_m=fp8_gemv_max_m
+                x,
+                layer.lex4_w_fp8,
+                layer.lex4_w_sc,
+                layer.lex4_w_sc_row,
+                bias=bias,
+                gemv_max_m=fp8_gemv_max_m,
+                pad64_small_m=pad64_small_m,
             )
 
     class Lex4W8A16LMHeadMethod(UnquantizedEmbeddingMethod):
@@ -342,14 +344,21 @@ def _make_method_classes(gemv_max_m: int, fp8_gemv_max_m: int, int8_mm_max_m: in
                 layer.lex4_w_i8,
                 layer.lex4_w_sc,
                 bias=bias,
-                gemv_max_m=max(gemv_max_m, 8),
+                gemv_max_m=max(gemv_max_m, 12),
                 int8_mm_max_m=max(int8_mm_max_m, 64),
+                pad64_small_m=False,
             )
 
     class Lex4FP8LMHeadMethod(UnquantizedEmbeddingMethod):
         def apply(self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
             return fp8_linear(
-                x, layer.lex4_w_fp8, layer.lex4_w_sc, layer.lex4_w_sc_row, bias=bias, gemv_max_m=fp8_gemv_max_m
+                x,
+                layer.lex4_w_fp8,
+                layer.lex4_w_sc,
+                layer.lex4_w_sc_row,
+                bias=bias,
+                gemv_max_m=fp8_gemv_max_m,
+                pad64_small_m=pad64_small_m,
             )
 
     return Lex4W8A16LinearMethod(), Lex4FP8LinearMethod(), Lex4W8A16LMHeadMethod(), Lex4FP8LMHeadMethod()
@@ -445,9 +454,10 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
     gemv_max_m = int(env_get("LEX4_W8A16_GEMV_MAX_M", "LEXICON_W8A16_GEMV_MAX_M", "8"))
     int8_mm_max_m = int(env_get("LEX4_INT8_MM_MAX_M", "LEXICON_INT8_MM_MAX_M", "64"))
     fp8_gemv_max_m = int(env_get("LEX4_FP8_GEMV_MAX_M", "LEXICON_FP8_GEMV_MAX_M", "8"))
+    pad64_small_m = env_get("LEX4_FP8_PAD64", "LEXICON_FP8_PAD64", "1") != "0"
 
     i8_method, fp8_method, i8_head_method, fp8_head_method = _make_method_classes(
-        gemv_max_m, fp8_gemv_max_m, int8_mm_max_m
+        gemv_max_m, fp8_gemv_max_m, int8_mm_max_m, pad64_small_m=pad64_small_m
     )
 
     if enable_hc:
@@ -540,6 +550,27 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
         _get_dequant_buf(16384 * 2048, first_dev)
 
     _get_ext()
+    if first_dev is not None and env_get("LEX4_SM121_HC_FUSED", "LEXICON_SM121_HC_FUSED", "0") == "1":
+        try:
+            from vllm.models.qwen4_exp.nvidia.ops import hc as _hc_ops
+
+            for _m in target_model.modules():
+                _up = getattr(_m, "input_mix_weight_up", None)
+                _wb = getattr(_up, "lex4_w_bf16", None) if _up is not None else None
+                if _wb is None and _up is not None:
+                    _wb = getattr(_up, "weight", None)
+                if _wb is not None and _wb.numel() > 0 and _wb.dtype == torch.bfloat16:
+                    _n, _k = int(_wb.shape[0]), int(_wb.shape[1])
+                    if _hc_ops.hc_up_gate_mix_triton_supported(_wb, getattr(_m, "hc_count", 4)):
+                        for _wm in (24, 32, 40, 64, 512, 8192):
+                            _lr = torch.zeros((_wm, _k), dtype=torch.bfloat16, device=_wb.device)
+                            _xn = torch.zeros((_wm, _n), dtype=torch.bfloat16, device=_wb.device)
+                            _hc_ops.hc_up_gate_mix_triton(_lr, _xn, _wb)
+                        torch.cuda.synchronize()
+                        print("[lexicon_v4] pre-warmed hc_up_gate_mix_triton for M=24/32/40/64/512/8192", flush=True)
+                    break
+        except Exception as _exc:
+            print(f"[lexicon_v4] hc_up_gate_mix_triton warmup skipped: {_exc}", flush=True)
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -662,6 +693,7 @@ def install_dflash_hot_vocab_head(
                 draft_model._lex4_hot_w_sc,
                 draft_model._lex4_hot_w_sc_row,
                 gemv_max_m=gemv_max_m,
+                pad64_small_m=env_get("LEX4_FP8_PAD64", "LEXICON_FP8_PAD64", "1") != "0",
             )
         else:
             logits = w8a16_linear(

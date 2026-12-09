@@ -964,6 +964,129 @@ def _install_sm121_cake_qsa_nvfp4_hook() -> None:
         pass
 
 
+def _install_sm121_qwen4_fast_hooks() -> None:
+    """Enable Blackwell SM121a Qwen4Exp fused HC + QSA kernels gated on sm_90/sm_100/sm_120."""
+    enable_hc = env_get("LEX4_SM121_HC_FUSED", "LEXICON_SM121_HC_FUSED", "0") == "1"
+    enable_hc_cutedsl = env_get("LEX4_SM121_HC_CUTEDSL", "LEXICON_SM121_HC_CUTEDSL", "0") == "1"
+    enable_qsa_sm120 = env_get("LEX4_SM121_QSA_TUNED", "LEXICON_SM121_QSA_TUNED", "0") == "1"
+    enable_qsa_fp8 = env_get("LEX4_SM121_QSA_FP8", "LEXICON_SM121_QSA_FP8", "0") == "1"
+    if not (enable_hc or enable_qsa_sm120 or enable_qsa_fp8):
+        return
+
+    try:
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_device_capability_family(120):
+            return
+    except Exception:
+        return
+
+    armed: list[str] = []
+
+    if enable_hc:
+        enable_hc_i8 = env_get("LEX4_SM121_HC_I8", "LEXICON_SM121_HC_I8", "1") != "0"
+        try:
+            from vllm.models.qwen4_exp.nvidia import hyperconnection as _hc_mod
+            from vllm.models.qwen4_exp.nvidia.ops import hc as _hc_ops
+
+            if not getattr(_hc_mod.GatedResidual, "_lex4_sm121_hc_patched", False):
+                _orig_up = _hc_mod.GatedResidual._up_gate_mix
+                _hc_ext_box: list[Any] = [None]
+
+                def _sm121_up_gate_mix(self_hc, lowrank, xn):
+                    up_mod = self_hc.input_mix_weight_up
+                    m = int(xn.shape[0])
+                    if enable_hc_i8 and 1 <= m <= 12 and self_hc.hc_count == 4:
+                        w_i8 = getattr(up_mod, "lex4_w_i8", None)
+                        w_sc = getattr(up_mod, "lex4_w_sc", None)
+                        if (
+                            w_i8 is not None
+                            and w_sc is not None
+                            and int(w_i8.shape[1]) == 256
+                            and lowrank.dtype == torch.bfloat16
+                            and xn.dtype == torch.bfloat16
+                        ):
+                            ext = _hc_ext_box[0]
+                            if ext is None:
+                                from .blackwell_mma import get_blackwell_mma_ext
+
+                                ext = get_blackwell_mma_ext()
+                                _hc_ext_box[0] = ext
+                            if hasattr(ext, "v45_hc_up_gate_mix_i8"):
+                                h_dim = int(w_i8.shape[0]) // 4
+                                lr_c = lowrank if lowrank.is_contiguous() else lowrank.contiguous()
+                                xn_c = xn if xn.is_contiguous() else xn.contiguous()
+                                out = torch.empty((m, h_dim), dtype=torch.bfloat16, device=xn.device)
+                                ext.v45_hc_up_gate_mix_i8(lr_c, xn_c, w_i8, w_sc, out)
+                                return out
+                    w_bf16 = getattr(up_mod, "lex4_w_bf16", None)
+                    if w_bf16 is None or w_bf16.numel() == 0:
+                        w_bf16 = getattr(up_mod, "weight", None)
+                    if w_bf16 is not None and w_bf16.numel() > 0 and w_bf16.dtype == torch.bfloat16:
+                        if (
+                            enable_hc_cutedsl
+                            and 1 <= m <= 16
+                            and _hc_ops.hc_up_gate_mix_small_m_supported(w_bf16, self_hc.hc_count)
+                        ):
+                            from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_up_gate_mix_small_m import (
+                                hc_up_gate_mix_small_m,
+                            )
+
+                            return hc_up_gate_mix_small_m(lowrank, xn, w_bf16)
+                        if m >= 17 and _hc_ops.hc_up_gate_mix_triton_supported(w_bf16, self_hc.hc_count):
+                            return _hc_ops.hc_up_gate_mix_triton(lowrank, xn, w_bf16)
+                    return _orig_up(self_hc, lowrank, xn)
+
+                _hc_mod.GatedResidual._up_gate_mix = _sm121_up_gate_mix
+                _hc_mod.GatedResidual._lex4_sm121_hc_patched = True
+                armed.append(
+                    ("hc_i8_m1_12+" if enable_hc_i8 else "")
+                    + ("hc_cutedsl_m13_16+" if enable_hc_cutedsl else "")
+                    + "hc_triton_m17+"
+                )
+        except Exception as exc:
+            print(f"[lexicon_v4] WARNING: SM121 HC fused hook skipped: {exc}", flush=True)
+
+    if enable_qsa_sm120:
+        try:
+            from vllm.models.qwen4_exp.nvidia.ops import qsa as _qsa_ops
+
+            if not getattr(_qsa_ops, "_lex4_sm121_patched", False):
+                _qsa_ops._is_sm120 = lambda: current_platform.is_device_capability_family(120)
+                _qsa_ops._lex4_sm121_patched = True
+                armed.append("qsa_sm120_cfg")
+        except Exception as exc:
+            print(f"[lexicon_v4] WARNING: SM121 QSA config hook skipped: {exc}", flush=True)
+
+    if enable_qsa_fp8:
+        try:
+            from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as _qsa_fp8_ops
+
+            if not getattr(_qsa_fp8_ops, "_lex4_sm121_patched", False):
+                _qsa_fp8_ops._is_sm100_family = lambda: (
+                    current_platform.is_device_capability_family(100)
+                    or current_platform.is_device_capability_family(120)
+                )
+                # GB10 (SM121a) has 101 KB SMEM vs GB300's 228 KB: default (bn=64, stages=5, fused=False)
+                # takes 142.4 ms/8K-chunk; (bn=16, nw=2, stages=3, fused=True) cuts QSA prefill to 103.3 ms (-39 ms!).
+                _orig_sel = _qsa_fp8_ops._select_decode_config
+                _qsa_fp8_ops._DECODE_DEFAULT_CONFIG = (16, 1, 3, True)
+
+                def _sm121_select_decode_config(base_programs: int, selection_width: int):
+                    if base_programs > 640:
+                        return (16, (selection_width + 15) // 16, 1, 2, 3, True, False)
+                    return _orig_sel(base_programs, selection_width)
+
+                _qsa_fp8_ops._select_decode_config = _sm121_select_decode_config
+                _qsa_fp8_ops._lex4_sm121_patched = True
+                armed.append("qsa_fp8_sm121_pdl")
+        except Exception as exc:
+            print(f"[lexicon_v4] WARNING: SM121 QSA FP8 hook skipped: {exc}", flush=True)
+
+    if armed:
+        print(f"[lexicon_v4] SM121a Qwen4 fast hooks armed: {', '.join(armed)}", flush=True)
+
+
 def register():
     """vLLM general plugin entry point: transparently route `.lex4` MoE layers to LexiconV4MoEMethod."""
     flag = env_opt("LEX4_ENABLED", "LEXICON_V4")
@@ -973,6 +1096,7 @@ def register():
         raise ValueError(f"LEX4_ENABLED / LEXICON_V4 must be '1' or '0', got {flag!r}")
 
     _install_sm121_cake_qsa_nvfp4_hook()
+    _install_sm121_qwen4_fast_hooks()
     _install_qwen4_dflash_hooks()
 
     from . import w8a16_dense

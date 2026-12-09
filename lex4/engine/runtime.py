@@ -430,6 +430,9 @@ class LexiconV4MoELayer:
             or default_chunk
         )
         self.v3_prefill_fp8 = (os.environ.get("LEX4_V3_PREFILL_FP8", "0") == "1")
+        self.v3_prefill_v45 = (os.environ.get("LEX4_V3_PREFILL_V45", "1") != "0")
+        self.v3_prefill_red_bf16 = (os.environ.get("LEX4_V3_PREFILL_RED_BF16", "1") != "0")
+        self.v3_v45_min_t = int(os.environ.get("LEX4_V3_V45_MIN_T", "1024"))
         # Pre-warm CUDA extension once on layer creation (safe outside CUDA graphs!)
         self.ext = get_blackwell_mma_ext()
 
@@ -892,9 +895,9 @@ class LexiconV4MoELayer:
             self.ext.v43_rht128_bf16_zero(hidden_states, self.s_in, xr, out_f32)
             if is_trellis_v3:
                 # Micro-profiled GB10 optimum for Trellis v3:
-                #   T=1 & T=5..12: (2,2); T=2..4: (1,2) zero split-K write doubling; T>=16 (C4/C8): (1,1).
-                sk1 = 1 if (2 <= T <= 4) else (2 if (T <= 12 and (H >> 7) >= 2) else 1)
-                sk2 = 2 if (T <= 12 and (self.I >> 7) >= 2) else 1
+                #   T=1..4: (2,2) (-0.28 ms on T=3 prose); T=5..12: (2,1) (-0.10 ms on T=8 code); T>=13 (C4/C8): (1,1).
+                sk1 = 2 if (T <= 12 and (H >> 7) >= 2) else 1
+                sk2 = 2 if (T <= 4 and (self.I >> 7) >= 2) else 1
             else:
                 # T=2..4: sk1=1 hits 98.0% DRAM roof with zero split-K write doubling & higher precision;
                 # T=1 (8 experts) and T=5..16: sk1=2 hits 99.4% DRAM roof (232.6 GB/s on GB10)!
@@ -977,7 +980,23 @@ class LexiconV4MoELayer:
 
         # Path B: T > 16 (Prefill) & SymVQ T >= 5 — Warp-Parallel Task Builder + 1-Pass FWHT FP8 + Direct PTX MMA!
         ws.ensure_capacity(T)
-        if T <= 128:
+        use_v45_fp8 = (
+            is_trellis_v3
+            and self.v3_prefill_fp8
+            and self.v3_prefill_v45
+            and T >= self.v3_v45_min_t
+            and hasattr(self.ext, "v45_trellis_v3_fp8_mma_forward")
+        )
+        use_v45_red_bf16 = (
+            use_v45_fp8
+            and self.v3_prefill_red_bf16
+            and wave_accum_f32 is None
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+        )
+        if use_v45_fp8:
+            bm_s, bm_l, thr = 128, 128, 128
+        elif T <= 128:
             bm_s, bm_l, thr = 16, 16, 16
         elif T <= 512:
             bm_s, bm_l, thr = 16, 64, 16
@@ -991,7 +1010,8 @@ class LexiconV4MoELayer:
         sw = ws.sorted_w[:M_tot]
         inv_pos = ws.inv_pos[:M_tot]
         use_gather_reduce = (
-            wave_accum_f32 is None
+            not use_v45_red_bf16
+            and wave_accum_f32 is None
             and (H & 7) == 0
             and K_top <= 32
             and output.dtype == torch.bfloat16
@@ -1101,48 +1121,61 @@ class LexiconV4MoELayer:
                 hidden_states, self.H128, self.s_in, out_fp8=x_fp8, out_sc=x_sc
             )
         fc1_out = ws.fc1_out[:M_tot]
-        n_fp8_tiers = 7 if is_trellis_v3 else 5
-        trellis_fp8_fn = v44_trellis_v3_fp8_mma_grouped_moe if is_trellis_v3 else v42_trellis_mma_grouped_moe
-        for tid in range(n_fp8_tiers):
-            cnt = self.counts_fc1[tid]
-            if cnt == 0:
-                continue
-            gx_s = min(M_tot, cnt) if bm_l != bm_s else min(M_tot, cnt + (M_tot + bm_s - 1) // bm_s)
-            if is_trellis:
-                trellis_fp8_fn(
+        if use_v45_fp8:
+            for tid in range(7):
+                cnt = self.counts_fc1[tid]
+                if cnt == 0:
+                    continue
+                gx_s = min(M_tot, cnt + (M_tot + 127) // 128)
+                self.ext.v45_trellis_v3_fp8_mma_forward(
                     x_fp8, x_sc, self.fc1_p0[tid], self.fc1_sc[tid], self.g_lut_u8,
                     ws.fc1_te[2 * tid], ws.fc1_tm0[2 * tid], ws.fc1_tml[2 * tid],
-                    st_i32, sw, fc1_out, tier=tid, N=self.fc1_n, K=H, bm=bm_s,
-                    gather_a=True, scale_out=False, num_tasks=ws.fc1_ntasks[2 * tid:2 * tid + 1],
-                    max_grid_x=gx_s, g_scale=self.g_scale,
+                    ws.fc1_ntasks[2 * tid:2 * tid + 1], st_i32, sw, fc1_out,
+                    tid, self.fc1_n, H, gx_s, self.g_scale, True, False, False,
                 )
-                if bm_l != bm_s:
-                    gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + bm_l - 1) // bm_l, ws.cap)
+        else:
+            n_fp8_tiers = 7 if is_trellis_v3 else 5
+            trellis_fp8_fn = v44_trellis_v3_fp8_mma_grouped_moe if is_trellis_v3 else v42_trellis_mma_grouped_moe
+            for tid in range(n_fp8_tiers):
+                cnt = self.counts_fc1[tid]
+                if cnt == 0:
+                    continue
+                gx_s = min(M_tot, cnt) if bm_l != bm_s else min(M_tot, cnt + (M_tot + bm_s - 1) // bm_s)
+                if is_trellis:
                     trellis_fp8_fn(
                         x_fp8, x_sc, self.fc1_p0[tid], self.fc1_sc[tid], self.g_lut_u8,
-                        ws.fc1_te[2 * tid + 1], ws.fc1_tm0[2 * tid + 1], ws.fc1_tml[2 * tid + 1],
-                        st_i32, sw, fc1_out, tier=tid, N=self.fc1_n, K=H, bm=bm_l,
-                        gather_a=True, scale_out=False, num_tasks=ws.fc1_ntasks[2 * tid + 1:2 * tid + 2],
-                        max_grid_x=gx_l, g_scale=self.g_scale,
+                        ws.fc1_te[2 * tid], ws.fc1_tm0[2 * tid], ws.fc1_tml[2 * tid],
+                        st_i32, sw, fc1_out, tier=tid, N=self.fc1_n, K=H, bm=bm_s,
+                        gather_a=True, scale_out=False, num_tasks=ws.fc1_ntasks[2 * tid:2 * tid + 1],
+                        max_grid_x=gx_s, g_scale=self.g_scale,
                     )
-            else:
-                cbs = self.cb_scales[tid]
-                v4_mma_grouped_moe(
-                    x_fp8, x_sc, self.fc1_p0[tid], self.fc1_p1[tid], self.fc1_p2[tid], self.fc1_sc[tid],
-                    self.cb_mma[tid], ws.fc1_te[2 * tid], ws.fc1_tm0[2 * tid], ws.fc1_tml[2 * tid],
-                    st_i32, sw, fc1_out, tier=tid, N=self.fc1_n, K=H, bm=bm_s,
-                    gather_a=True, scale_out=False, num_tasks=ws.fc1_ntasks[2 * tid:2 * tid + 1],
-                    max_grid_x=gx_s, cb_scale=cbs,
-                )
-                if bm_l != bm_s:
-                    gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + bm_l - 1) // bm_l, ws.cap)
+                    if bm_l != bm_s:
+                        gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + bm_l - 1) // bm_l, ws.cap)
+                        trellis_fp8_fn(
+                            x_fp8, x_sc, self.fc1_p0[tid], self.fc1_sc[tid], self.g_lut_u8,
+                            ws.fc1_te[2 * tid + 1], ws.fc1_tm0[2 * tid + 1], ws.fc1_tml[2 * tid + 1],
+                            st_i32, sw, fc1_out, tier=tid, N=self.fc1_n, K=H, bm=bm_l,
+                            gather_a=True, scale_out=False, num_tasks=ws.fc1_ntasks[2 * tid + 1:2 * tid + 2],
+                            max_grid_x=gx_l, g_scale=self.g_scale,
+                        )
+                else:
+                    cbs = self.cb_scales[tid]
                     v4_mma_grouped_moe(
                         x_fp8, x_sc, self.fc1_p0[tid], self.fc1_p1[tid], self.fc1_p2[tid], self.fc1_sc[tid],
-                        self.cb_mma[tid], ws.fc1_te[2 * tid + 1], ws.fc1_tm0[2 * tid + 1], ws.fc1_tml[2 * tid + 1],
-                        st_i32, sw, fc1_out, tier=tid, N=self.fc1_n, K=H, bm=bm_l,
-                        gather_a=True, scale_out=False, num_tasks=ws.fc1_ntasks[2 * tid + 1:2 * tid + 2],
-                        max_grid_x=gx_l, cb_scale=cbs,
+                        self.cb_mma[tid], ws.fc1_te[2 * tid], ws.fc1_tm0[2 * tid], ws.fc1_tml[2 * tid],
+                        st_i32, sw, fc1_out, tier=tid, N=self.fc1_n, K=H, bm=bm_s,
+                        gather_a=True, scale_out=False, num_tasks=ws.fc1_ntasks[2 * tid:2 * tid + 1],
+                        max_grid_x=gx_s, cb_scale=cbs,
                     )
+                    if bm_l != bm_s:
+                        gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + bm_l - 1) // bm_l, ws.cap)
+                        v4_mma_grouped_moe(
+                            x_fp8, x_sc, self.fc1_p0[tid], self.fc1_p1[tid], self.fc1_p2[tid], self.fc1_sc[tid],
+                            self.cb_mma[tid], ws.fc1_te[2 * tid + 1], ws.fc1_tm0[2 * tid + 1], ws.fc1_tml[2 * tid + 1],
+                            st_i32, sw, fc1_out, tier=tid, N=self.fc1_n, K=H, bm=bm_l,
+                            gather_a=True, scale_out=False, num_tasks=ws.fc1_ntasks[2 * tid + 1:2 * tid + 2],
+                            max_grid_x=gx_l, cb_scale=cbs,
+                        )
 
         m_fp8, m_sc = ws.m_fp8[:M_tot], ws.m_sc[:M_tot]
         if self.I <= 8192 and (self.I % 128 == 0) and fc1_out.dtype == torch.bfloat16:
@@ -1152,47 +1185,75 @@ class LexiconV4MoELayer:
                 fc1_out, self.H128, signs_1d=self.s_mid, limit=self.swiglu_limit,
                 out_fp8=m_fp8, out_sc=m_sc,
             )
-        fc2_out = ws.fc2_out[:M_tot]
-        for tid in range(n_fp8_tiers):
-            cnt = self.counts_fc2[tid]
-            if cnt == 0:
-                continue
-            gx_s = min(M_tot, cnt) if bm_l != bm_s else min(M_tot, cnt + (M_tot + bm_s - 1) // bm_s)
-            if is_trellis:
-                trellis_fp8_fn(
+        if use_v45_red_bf16:
+            output.zero_()
+            for tid in range(7):
+                cnt = self.counts_fc2[tid]
+                if cnt == 0:
+                    continue
+                gx_s = min(M_tot, cnt + (M_tot + 127) // 128)
+                self.ext.v45_trellis_v3_fp8_mma_forward(
                     m_fp8, m_sc, self.fc2_p0[tid], self.fc2_sc[tid], self.g_lut_u8,
                     ws.fc2_te[2 * tid], ws.fc2_tm0[2 * tid], ws.fc2_tml[2 * tid],
-                    st_i32, sw, fc2_out, tier=tid, N=H, K=self.I, bm=bm_s,
-                    gather_a=False, scale_out=True, num_tasks=ws.fc2_ntasks[2 * tid:2 * tid + 1],
-                    max_grid_x=gx_s, g_scale=self.g_scale,
+                    ws.fc2_ntasks[2 * tid:2 * tid + 1], st_i32, sw, output,
+                    tid, H, self.I, gx_s, self.g_scale, False, True, True,
                 )
-                if bm_l != bm_s:
-                    gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + bm_l - 1) // bm_l, ws.cap)
+            return output
+
+        fc2_out = ws.fc2_out[:M_tot]
+        if use_v45_fp8:
+            for tid in range(7):
+                cnt = self.counts_fc2[tid]
+                if cnt == 0:
+                    continue
+                gx_s = min(M_tot, cnt + (M_tot + 127) // 128)
+                self.ext.v45_trellis_v3_fp8_mma_forward(
+                    m_fp8, m_sc, self.fc2_p0[tid], self.fc2_sc[tid], self.g_lut_u8,
+                    ws.fc2_te[2 * tid], ws.fc2_tm0[2 * tid], ws.fc2_tml[2 * tid],
+                    ws.fc2_ntasks[2 * tid:2 * tid + 1], st_i32, sw, fc2_out,
+                    tid, H, self.I, gx_s, self.g_scale, False, True, False,
+                )
+        else:
+            for tid in range(n_fp8_tiers):
+                cnt = self.counts_fc2[tid]
+                if cnt == 0:
+                    continue
+                gx_s = min(M_tot, cnt) if bm_l != bm_s else min(M_tot, cnt + (M_tot + bm_s - 1) // bm_s)
+                if is_trellis:
                     trellis_fp8_fn(
                         m_fp8, m_sc, self.fc2_p0[tid], self.fc2_sc[tid], self.g_lut_u8,
-                        ws.fc2_te[2 * tid + 1], ws.fc2_tm0[2 * tid + 1], ws.fc2_tml[2 * tid + 1],
-                        st_i32, sw, fc2_out, tier=tid, N=H, K=self.I, bm=bm_l,
-                        gather_a=False, scale_out=True, num_tasks=ws.fc2_ntasks[2 * tid + 1:2 * tid + 2],
-                        max_grid_x=gx_l, g_scale=self.g_scale,
+                        ws.fc2_te[2 * tid], ws.fc2_tm0[2 * tid], ws.fc2_tml[2 * tid],
+                        st_i32, sw, fc2_out, tier=tid, N=H, K=self.I, bm=bm_s,
+                        gather_a=False, scale_out=True, num_tasks=ws.fc2_ntasks[2 * tid:2 * tid + 1],
+                        max_grid_x=gx_s, g_scale=self.g_scale,
                     )
-            else:
-                cbs = self.cb_scales[tid]
-                v4_mma_grouped_moe(
-                    m_fp8, m_sc, self.fc2_p0[tid], self.fc2_p1[tid], self.fc2_p2[tid], self.fc2_sc[tid],
-                    self.cb_mma[tid], ws.fc2_te[2 * tid], ws.fc2_tm0[2 * tid], ws.fc2_tml[2 * tid],
-                    st_i32, sw, fc2_out, tier=tid, N=H, K=self.I, bm=bm_s,
-                    gather_a=False, scale_out=True, num_tasks=ws.fc2_ntasks[2 * tid:2 * tid + 1],
-                    max_grid_x=gx_s, cb_scale=cbs,
-                )
-                if bm_l != bm_s:
-                    gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + bm_l - 1) // bm_l, ws.cap)
+                    if bm_l != bm_s:
+                        gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + bm_l - 1) // bm_l, ws.cap)
+                        trellis_fp8_fn(
+                            m_fp8, m_sc, self.fc2_p0[tid], self.fc2_sc[tid], self.g_lut_u8,
+                            ws.fc2_te[2 * tid + 1], ws.fc2_tm0[2 * tid + 1], ws.fc2_tml[2 * tid + 1],
+                            st_i32, sw, fc2_out, tier=tid, N=H, K=self.I, bm=bm_l,
+                            gather_a=False, scale_out=True, num_tasks=ws.fc2_ntasks[2 * tid + 1:2 * tid + 2],
+                            max_grid_x=gx_l, g_scale=self.g_scale,
+                        )
+                else:
+                    cbs = self.cb_scales[tid]
                     v4_mma_grouped_moe(
                         m_fp8, m_sc, self.fc2_p0[tid], self.fc2_p1[tid], self.fc2_p2[tid], self.fc2_sc[tid],
-                        self.cb_mma[tid], ws.fc2_te[2 * tid + 1], ws.fc2_tm0[2 * tid + 1], ws.fc2_tml[2 * tid + 1],
-                        st_i32, sw, fc2_out, tier=tid, N=H, K=self.I, bm=bm_l,
-                        gather_a=False, scale_out=True, num_tasks=ws.fc2_ntasks[2 * tid + 1:2 * tid + 2],
-                        max_grid_x=gx_l, cb_scale=cbs,
+                        self.cb_mma[tid], ws.fc2_te[2 * tid], ws.fc2_tm0[2 * tid], ws.fc2_tml[2 * tid],
+                        st_i32, sw, fc2_out, tier=tid, N=H, K=self.I, bm=bm_s,
+                        gather_a=False, scale_out=True, num_tasks=ws.fc2_ntasks[2 * tid:2 * tid + 1],
+                        max_grid_x=gx_s, cb_scale=cbs,
                     )
+                    if bm_l != bm_s:
+                        gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + bm_l - 1) // bm_l, ws.cap)
+                        v4_mma_grouped_moe(
+                            m_fp8, m_sc, self.fc2_p0[tid], self.fc2_p1[tid], self.fc2_p2[tid], self.fc2_sc[tid],
+                            self.cb_mma[tid], ws.fc2_te[2 * tid + 1], ws.fc2_tm0[2 * tid + 1], ws.fc2_tml[2 * tid + 1],
+                            st_i32, sw, fc2_out, tier=tid, N=H, K=self.I, bm=bm_l,
+                            gather_a=False, scale_out=True, num_tasks=ws.fc2_ntasks[2 * tid + 1:2 * tid + 2],
+                            max_grid_x=gx_l, cb_scale=cbs,
+                        )
 
         if wave_accum_f32 is not None:
             self.ext.v4_scatter_add_masked_f32(fc2_out, st_i32, ws.n_hit_out, wave_accum_f32)
