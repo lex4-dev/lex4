@@ -44,7 +44,7 @@ Measured over all **248,320 vocabulary logits** (`98,256` tokens across 5 strict
 
 ## Official 7-Lane `SparkModelBench` Results (`1× NVIDIA DGX Spark`, TP=1)
 
-Unedited 7-lane run (`decode prefill c4 quality needles fidelity concurrency`, zero errors, all `SHA256SUMS` verified) with `RadixArk/Qwen4-35B-A3B-Dflash2`:
+Unedited 7-lane run (`decode prefill c4 quality needles fidelity concurrency`, zero errors, all `SHA256SUMS` verified; submitted in [SparkModelBench PR #51](https://github.com/Enntity/sparkmodelbench/pull/51)) with `RadixArk/Qwen4-35B-A3B-Dflash2`:
 
 | Pillar | Score | Measured Result |
 |---|---:|---|
