@@ -179,6 +179,36 @@ GPU_CATALOG: dict[str, GpuSpec] = {
         bf16_tflops=165.0,
         unified_memory=False,
     ),
+    "a100": GpuSpec(
+        key="a100",
+        name="NVIDIA A100 80GB SXM4",
+        cc_major=8,
+        cc_minor=0,
+        sm_count=108,
+        smem_per_sm_kb=164,
+        l2_cache_mb=40.0,
+        mem_total_gb=80.0,
+        usable_mem_gb=78.5,
+        mem_bw_gbps=2039.0,
+        fp8_tflops=312.0,
+        bf16_tflops=312.0,
+        unified_memory=False,
+    ),
+    "rtx3090": GpuSpec(
+        key="rtx3090",
+        name="NVIDIA GeForce RTX 3090 (24 GB)",
+        cc_major=8,
+        cc_minor=6,
+        sm_count=82,
+        smem_per_sm_kb=101,
+        l2_cache_mb=6.0,
+        mem_total_gb=24.0,
+        usable_mem_gb=23.2,
+        mem_bw_gbps=936.0,
+        fp8_tflops=71.0,
+        bf16_tflops=71.0,
+        unified_memory=False,
+    ),
     "h100": GpuSpec(
         key="h100",
         name="NVIDIA H100 80GB HBM3",
@@ -242,6 +272,11 @@ GPU_ALIASES: dict[str, str] = {
     "4090": "rtx4090",
     "rtx4090": "rtx4090",
     "rtx-4090": "rtx4090",
+    "a100": "a100",
+    "a100-80gb": "a100",
+    "3090": "rtx3090",
+    "rtx3090": "rtx3090",
+    "rtx-3090": "rtx3090",
     "h100": "h100",
     "h200": "h200",
     "b200": "b200",
@@ -599,7 +634,9 @@ class ExecutionPlan:
 
 def derive_execution_plan(spec: GpuSpec, *, paged: bool = False) -> ExecutionPlan:
     """Derive a complete zero-env-var execution plan analytically from ``GpuSpec``."""
-    use_fp8_moe = spec.is_blackwell and spec.has_fp8_tc
+    # Portable SM89+ (Ada/Hopper/Blackwell) native mma.m16n8k32.e4m3 cooperative v45 prefill;
+    # SM80/SM86 (A100/RTX 3090) cleanly use exact BF16 Tensor Core MMA.
+    use_fp8_moe = spec.has_fp8_tc
     use_v45 = use_fp8_moe
     use_red_bf16 = use_v45 and spec.has_red_bf16
 

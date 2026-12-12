@@ -781,7 +781,7 @@ def cmd_estimate(args: argparse.Namespace) -> int:
 
     if args.all_gpus:
         rows = []
-        for gkey in ("gb10", "rtx5090", "rtx6000-blackwell", "rtx4090", "h100", "h200", "b200"):
+        for gkey in ("gb10", "rtx5090", "rtx6000-blackwell", "rtx4090", "a100", "h100", "h200", "b200"):
             gpu = GPU_CATALOG[gkey]
             est = estimate_performance(
                 model,

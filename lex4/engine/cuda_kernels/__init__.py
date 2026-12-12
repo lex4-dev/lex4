@@ -1,0 +1,306 @@
+"""Modular, multi-architecture (SM80..SM121a) CUDA kernel assembler and JIT builder for Lex4.
+
+Splits the former 4,810-line monolithic ``blackwell_mma.py`` into clean, self-contained kernel
+modules while keeping the GB10 SM121a hot-path inner loops (``v44``/``v45``) bit-identical:
+  - ``ptx_primitives.py`` : Portable SM80..SM121a PTX primitives (native FP8 MMA on SM89+,
+                            exact BF16 Tensor Core fallback on SM80/SM86, Hopper/Blackwell
+                            ``red.relaxed`` PTX with ``atomicAdd`` fallback on SM80/SM86/SM89)
+  - ``symvq_legacy.py``   : Legacy v1 SymVQ kernels + shared tier task builder & scatter-add
+  - ``trellis_v2_ops.py`` : Trellis v2 (v42/v43) + RHT-128, SwiGLU, routing, SM-copy, BF16 GEMV
+  - ``trellis_v3.py``     : Trellis v3 (v44/v45) 7-tier unique-expert decode, BF16 MMA, and
+                            cooperative SMEM FP8 MMA (parameterized via ``LEX4_V45_MIN_BLOCKS``)
+  - ``dense_w8a16.py``    : W8A16/FP8 dense GEMV, zero-pad row quant, INT8 epilogue, and v45 INT8 HC
+"""
+from __future__ import annotations
+
+import functools
+import os
+
+from .dense_w8a16 import DENSE_W8A16_SRC
+from .ptx_primitives import PTX_PRIMITIVES_SRC
+from .symvq_legacy import SYMVQ_LEGACY_SRC
+from .trellis_v2_ops import TRELLIS_V2_OPS_SRC
+from .trellis_v3 import TRELLIS_V3_SRC
+
+KERNEL_ABI_VERSION = "mma_v17"
+
+EXPORTED_FUNCTIONS: tuple[str, ...] = (
+    "v4_mma_forward",
+    "v4_unified_decode_gemv",
+    "v4_build_tier_tasks",
+    "v4_scatter_add_masked_f32",
+    "v42_trellis_mma_forward",
+    "v42_trellis_unified_decode_gemv",
+    "v43_pack_decode_groups",
+    "v43_rht128_bf16_zero",
+    "v43_swiglu_rht128_bf16_sk",
+    "v43_rht128_quant_fp8_1pass",
+    "v43_swiglu_rht128_quant_fp8_1pass",
+    "v43_trellis_unique_decode_gemm",
+    "v43_fused_route_resident",
+    "v43_sm_copy_batch_u4",
+    "v43_bf16_gemv_coop",
+    "v44_trellis_v3_unique_decode_gemm",
+    "v44_trellis_v3_bf16_mma_forward",
+    "v44_trellis_v3_fp8_mma_forward",
+    "v45_trellis_v3_fp8_mma_forward",
+    "v44_build_tier_tasks_inv",
+    "v44_w8a16_gemv_coop",
+    "v44_fp8_gemv_coop",
+    "v44_quant_bf16_to_fp8_row",
+    "v44_quant_bf16_to_i8_row",
+    "v44_i32_scale_to_bf16",
+    "v44_gather_reduce_bf16",
+    "v44_w8a16_dequant_bf16",
+    "v45_hc_up_gate_mix_i8",
+)
+
+CPP_DECLARATIONS = """
+#include <vector>
+void v4_mma_forward(
+    torch::Tensor a_fp8, torch::Tensor a_sc,
+    torch::Tensor p0, torch::Tensor p1, torch::Tensor p2,
+    torch::Tensor w_sc, torch::Tensor cb,
+    torch::Tensor te, torch::Tensor tm0, torch::Tensor tml,
+    torch::Tensor ntasks,
+    torch::Tensor gidx, torch::Tensor ow,
+    torch::Tensor out, int tier, int N, int K, int bm, int max_grid_x, double cb_scale,
+    bool gather_a, bool scale_out, bool is_moe);
+
+void v4_unified_decode_gemv(
+    torch::Tensor a_bf16,
+    std::vector<torch::Tensor> p0_list,
+    std::vector<torch::Tensor> p1_list,
+    std::vector<torch::Tensor> p2_list,
+    std::vector<torch::Tensor> wsc_list,
+    std::vector<torch::Tensor> cb_list,
+    std::vector<double> cb_scales,
+    torch::Tensor topk_ids,
+    torch::Tensor topk_w,
+    torch::Tensor e_to_tier,
+    torch::Tensor e_to_loc,
+    torch::Tensor miss_flags,
+    torch::Tensor out,
+    int N, int K, int top_k, int split_k,
+    bool gather_a, bool scale_out, bool reduce_tok);
+
+void v4_build_tier_tasks(
+    torch::Tensor topk_ids, torch::Tensor topk_w,
+    torch::Tensor e_to_tier_fc1, torch::Tensor e_to_loc_fc1,
+    torch::Tensor e_to_tier_fc2, torch::Tensor e_to_loc_fc2,
+    torch::Tensor miss_flags, torch::Tensor n_hit_out,
+    torch::Tensor sorted_tok_i32, torch::Tensor sorted_tok_i64, torch::Tensor sorted_w_out,
+    torch::Tensor fc1_te, torch::Tensor fc1_tm0, torch::Tensor fc1_tml, torch::Tensor fc1_ntasks,
+    torch::Tensor fc2_te, torch::Tensor fc2_tm0, torch::Tensor fc2_tml, torch::Tensor fc2_ntasks,
+    int E, int top_k, int bm_s, int bm_l, int thr);
+
+void v4_scatter_add_masked_f32(
+    torch::Tensor fc2_out, torch::Tensor sorted_tok_i32,
+    torch::Tensor n_hit_out, torch::Tensor out_f32);
+
+void v42_trellis_mma_forward(
+    torch::Tensor a_fp8, torch::Tensor a_sc,
+    torch::Tensor p0, torch::Tensor w_sc, torch::Tensor g_lut_u8,
+    torch::Tensor te, torch::Tensor tm0, torch::Tensor tml,
+    torch::Tensor ntasks, torch::Tensor gidx, torch::Tensor ow,
+    torch::Tensor out, int tier, int N, int K, int bm, int max_grid_x, double g_scale,
+    bool gather_a, bool scale_out, bool is_moe);
+
+void v42_trellis_unified_decode_gemv(
+    torch::Tensor a_bf16,
+    std::vector<torch::Tensor> p0_list,
+    std::vector<torch::Tensor> wsc_list,
+    torch::Tensor g_lut_f32,
+    torch::Tensor topk_ids,
+    torch::Tensor topk_w,
+    torch::Tensor e_to_tier,
+    torch::Tensor e_to_loc,
+    torch::Tensor miss_flags,
+    torch::Tensor out,
+    int N, int K, int top_k, int split_k,
+    bool gather_a, bool scale_out, bool reduce_tok);
+
+void v43_pack_decode_groups(
+    torch::Tensor topk_ids, torch::Tensor topk_w,
+    torch::Tensor e_to_tier_fc1, torch::Tensor e_to_loc_fc1,
+    torch::Tensor e_to_tier_fc2, torch::Tensor e_to_loc_fc2,
+    torch::Tensor miss_flags, torch::Tensor n_hit_out,
+    torch::Tensor sorted_tok, torch::Tensor sorted_w,
+    torch::Tensor u_tier_fc1, torch::Tensor u_loc_fc1,
+    torch::Tensor u_tier_fc2, torch::Tensor u_loc_fc2,
+    torch::Tensor u_m0, torch::Tensor u_mlen, torch::Tensor n_tasks_out,
+    int E, int top_k);
+
+void v43_rht128_bf16_zero(
+    torch::Tensor x, torch::Tensor s_in, torch::Tensor out, torch::Tensor zero_f32);
+
+void v43_swiglu_rht128_bf16_sk(
+    torch::Tensor fc1_0, torch::Tensor fc1_1, torch::Tensor s_mid,
+    torch::Tensor n_hit_out, torch::Tensor out, double limit, bool split_k2);
+
+void v43_rht128_quant_fp8_1pass(
+    torch::Tensor x, torch::Tensor s_in, torch::Tensor out_fp8, torch::Tensor out_sc);
+
+void v43_swiglu_rht128_quant_fp8_1pass(
+    torch::Tensor fc1, torch::Tensor s_mid, torch::Tensor out_fp8, torch::Tensor out_sc, double limit);
+
+void v43_trellis_unique_decode_gemm(
+    torch::Tensor a_bf16,
+    std::vector<torch::Tensor> p0_list,
+    std::vector<torch::Tensor> wsc_list,
+    torch::Tensor g_lut_f32,
+    torch::Tensor u_tier, torch::Tensor u_loc, torch::Tensor u_m0, torch::Tensor u_mlen,
+    torch::Tensor n_tasks, torch::Tensor sorted_tok, torch::Tensor sorted_w,
+    torch::Tensor out,
+    int u_max, int M_tot, int N, int K, int split_k,
+    bool gather_a, bool scale_out, bool reduce_tok);
+
+void v43_fused_route_resident(
+    torch::Tensor logits, torch::Tensor bias, torch::Tensor resident_mask,
+    torch::Tensor topk_ids, torch::Tensor topk_w,
+    torch::Tensor flags, torch::Tensor mass,
+    int top_k, bool is_sigmoid, bool renormalize, double scale, double miss_thr);
+
+void v43_sm_copy_batch_u4(
+    torch::Tensor src_ptrs, torch::Tensor dst_ptrs, torch::Tensor n_u4s, int n_items);
+
+void v43_bf16_gemv_coop(torch::Tensor x, torch::Tensor w, torch::Tensor y);
+
+void v44_trellis_v3_unique_decode_gemm(
+    torch::Tensor a_bf16,
+    std::vector<torch::Tensor> p0_list,
+    std::vector<torch::Tensor> wsc_list,
+    torch::Tensor g_lut_f32,
+    torch::Tensor u_tier, torch::Tensor u_loc, torch::Tensor u_m0, torch::Tensor u_mlen,
+    torch::Tensor n_tasks, torch::Tensor sorted_tok, torch::Tensor sorted_w,
+    torch::Tensor out,
+    int u_max, int M_tot, int N, int K, int split_k,
+    bool gather_a, bool scale_out, bool reduce_tok);
+
+void v44_trellis_v3_bf16_mma_forward(
+    torch::Tensor a_bf16,
+    torch::Tensor p0, torch::Tensor w_sc, torch::Tensor g_lut_bf16_u16,
+    torch::Tensor te, torch::Tensor tm0, torch::Tensor tml,
+    torch::Tensor ntasks, torch::Tensor gidx, torch::Tensor ow,
+    torch::Tensor out, int tier, int N, int K, int bm, int max_grid_x,
+    bool gather_a, bool scale_out, bool is_moe);
+
+void v44_trellis_v3_fp8_mma_forward(
+    torch::Tensor a_fp8, torch::Tensor a_sc,
+    torch::Tensor p0, torch::Tensor w_sc, torch::Tensor g_lut_u8,
+    torch::Tensor te, torch::Tensor tm0, torch::Tensor tml,
+    torch::Tensor ntasks, torch::Tensor gidx, torch::Tensor ow,
+    torch::Tensor out, int tier, int N, int K, int bm, int max_grid_x, double g_scale,
+    bool gather_a, bool scale_out, bool is_moe);
+
+void v45_trellis_v3_fp8_mma_forward(
+    torch::Tensor a_fp8, torch::Tensor a_sc,
+    torch::Tensor p0, torch::Tensor w_sc, torch::Tensor g_lut_u8,
+    torch::Tensor te, torch::Tensor tm0, torch::Tensor tml,
+    torch::Tensor ntasks, torch::Tensor gidx, torch::Tensor ow,
+    torch::Tensor out, int tier, int N, int K, int max_grid_x, double g_scale,
+    bool gather_a, bool scale_out, bool red_bf16);
+
+void v44_build_tier_tasks_inv(
+    torch::Tensor topk_ids, torch::Tensor topk_w,
+    torch::Tensor e_to_tier_fc1, torch::Tensor e_to_loc_fc1,
+    torch::Tensor e_to_tier_fc2, torch::Tensor e_to_loc_fc2,
+    torch::Tensor miss_flags, torch::Tensor n_hit_out,
+    torch::Tensor sorted_tok_i32, torch::Tensor sorted_tok_i64, torch::Tensor sorted_w_out,
+    torch::Tensor fc1_te, torch::Tensor fc1_tm0, torch::Tensor fc1_tml, torch::Tensor fc1_ntasks,
+    torch::Tensor fc2_te, torch::Tensor fc2_tm0, torch::Tensor fc2_tml, torch::Tensor fc2_ntasks,
+    torch::Tensor inv_pos_out,
+    int E, int top_k, int bm_s, int bm_l, int thr);
+
+void v44_w8a16_gemv_coop(torch::Tensor x, torch::Tensor w_i8, torch::Tensor w_sc, torch::Tensor y);
+
+void v44_fp8_gemv_coop(torch::Tensor x, torch::Tensor w_fp8, torch::Tensor w_sc, torch::Tensor y);
+
+void v44_quant_bf16_to_fp8_row(torch::Tensor x, torch::Tensor out_fp8, torch::Tensor out_sc);
+
+void v44_quant_bf16_to_i8_row(torch::Tensor x, torch::Tensor out_i8, torch::Tensor out_sc);
+
+void v44_i32_scale_to_bf16(torch::Tensor in_i32, torch::Tensor x_sc, torch::Tensor w_sc, torch::Tensor out_bf16);
+
+void v44_gather_reduce_bf16(torch::Tensor fc2_out, torch::Tensor inv_pos, torch::Tensor out_bf16, int top_k);
+
+void v44_w8a16_dequant_bf16(torch::Tensor w_i8, torch::Tensor w_sc, torch::Tensor out_bf16);
+
+void v45_hc_up_gate_mix_i8(
+    torch::Tensor lr, torch::Tensor xn, torch::Tensor w_i8, torch::Tensor w_sc, torch::Tensor out);
+"""
+
+
+def assemble_cuda_source() -> str:
+    """Assemble the complete CUDA translation unit from modular kernel sources."""
+    return "\n".join(
+        (
+            PTX_PRIMITIVES_SRC,
+            SYMVQ_LEGACY_SRC,
+            TRELLIS_V2_OPS_SRC,
+            TRELLIS_V3_SRC,
+            DENSE_W8A16_SRC,
+        )
+    )
+
+
+def resolve_cuda_arch(cc: tuple[int, int] | None = None) -> str:
+    """Resolve the NVCC ``-arch=`` target string (SM80..SM121a) from env or CUDA capability."""
+    arch = (os.environ.get("LEX4_CUDA_ARCH") or os.environ.get("LEXICON_CUDA_ARCH") or "").strip()
+    if arch:
+        return arch
+    if cc is None:
+        import torch
+
+        maj, mn = torch.cuda.get_device_capability()
+    else:
+        maj, mn = cc
+    # Hopper (9.0) and Blackwell (10.0, 12.0, 12.1) enable arch-accelerated instructions via 'a'.
+    return f"sm_{maj}{mn}a" if maj >= 9 else f"sm_{maj}{mn}"
+
+
+def get_cuda_compile_defines(arch: str) -> list[str]:
+    """Return physics-derived compile-time ``-D`` flags for the target CUDA architecture."""
+    # Keep GB10/SM12x/SM90/SM100/SM89/SM80 at min_blocks=2 (256 threads x 2 = 512 threads/SM,
+    # optimal zero-spill occupancy on both 101 KB and 228 KB SMEM GPUs).
+    del arch
+    v45_min_blocks = int(os.environ.get("LEX4_V45_MIN_BLOCKS", "2"))
+    return [f"-DLEX4_V45_MIN_BLOCKS={v45_min_blocks}"]
+
+
+@functools.lru_cache(maxsize=4)
+def build_lex4_cuda_ext(arch_override: str = ""):
+    """JIT-compile (or load from per-arch cache) the portable SM80..SM121a Lex4 CUDA extension."""
+    from torch.utils.cpp_extension import load_inline
+
+    arch = arch_override.strip() or resolve_cuda_arch()
+    base_dir = (
+        os.environ.get("LEX4_EXT_CACHE")
+        or os.environ.get("LEXICON_V4_EXT_CACHE")
+        or os.environ.get("TORCH_EXTENSIONS_DIR")
+        or "/tmp/lex4_ext"
+    )
+    safe_arch = arch.replace("-", "_")
+    build_dir = os.path.join(base_dir, f"{KERNEL_ABI_VERSION}_{safe_arch}")
+    os.makedirs(build_dir, exist_ok=True)
+    defines = get_cuda_compile_defines(arch)
+    return load_inline(
+        name=f"lexicon_v4_cuda_{KERNEL_ABI_VERSION}_{safe_arch}",
+        cpp_sources=[CPP_DECLARATIONS],
+        cuda_sources=[assemble_cuda_source()],
+        functions=list(EXPORTED_FUNCTIONS),
+        extra_cuda_cflags=["-O3", f"-arch={arch}", "--use_fast_math", "-lineinfo", *defines],
+        build_directory=build_dir,
+        verbose=False,
+    )
+
+
+__all__ = [
+    "CPP_DECLARATIONS",
+    "EXPORTED_FUNCTIONS",
+    "KERNEL_ABI_VERSION",
+    "assemble_cuda_source",
+    "build_lex4_cuda_ext",
+    "get_cuda_compile_defines",
+    "resolve_cuda_arch",
+]

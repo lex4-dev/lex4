@@ -128,9 +128,20 @@ class TestHardwarePhysics(unittest.TestCase):
         self.assertEqual(plan_qsa_fp8_prefill_tile(h100), (64, 1, 4, 5, False, True))
         self.assertEqual(plan_qsa_fp8_prefill_tile(b200), (64, 1, 4, 5, False, True))
 
-        # Non-Blackwell (H100 / RTX 4090) does not force Blackwell-only v45 FP8 MMA
+        # SM89/SM90/SM100/SM120/SM121 all support native mma.m16n8k32.e4m3 cooperative v45 prefill;
+        # SM80 (A100) / SM86 (RTX 3090) cleanly fall back to exact BF16 MMA.
+        a100_plan = derive_execution_plan(resolve_gpu_spec("a100"))
+        self.assertFalse(a100_plan.v3_prefill_fp8)
+        self.assertFalse(a100_plan.v3_prefill_red_bf16)
+
+        rtx4090_plan = derive_execution_plan(resolve_gpu_spec("rtx4090"))
+        self.assertTrue(rtx4090_plan.v3_prefill_fp8)
+        self.assertTrue(rtx4090_plan.v3_prefill_v45)
+        self.assertFalse(rtx4090_plan.v3_prefill_red_bf16)
+
         h100_plan = derive_execution_plan(h100)
-        self.assertFalse(h100_plan.v3_prefill_fp8)
+        self.assertTrue(h100_plan.v3_prefill_fp8)
+        self.assertTrue(h100_plan.v3_prefill_red_bf16)
         self.assertFalse(h100_plan.fp8_pad64)
         self.assertEqual(h100_plan.int8_mm_max_m, 32)
         b200_plan = derive_execution_plan(b200)
@@ -202,7 +213,26 @@ class TestHardwarePhysics(unittest.TestCase):
         self.assertEqual(cli_main(["estimate", "qwen4-35b-a3b", "--gpu", "gb10"]), 0)
         self.assertEqual(cli_main(["estimate", "qwen4-35b-a3b", "--all-gpus"]), 0)
         self.assertEqual(cli_main(["estimate", "glm-5.3-flash", "--gpu", "gb10", "--json"]), 0)
-        self.assertGreaterEqual(len(GPU_CATALOG), 7)
+        self.assertGreaterEqual(len(GPU_CATALOG), 9)
+
+    def test_cuda_kernels_modular_source_and_arch_resolver(self) -> None:
+        from lex4.engine.cuda_kernels import EXPORTED_FUNCTIONS, assemble_cuda_source, resolve_cuda_arch
+
+        src = assemble_cuda_source()
+        self.assertIn("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32", src)
+        self.assertIn("lex4_mma_m16n8k32_fp8_emul", src)
+        self.assertIn("v45_trellis_v3_fp8_mma_128_kernel", src)
+        self.assertIn("v44_trellis_v3_unique_decode_gemm", src)
+        self.assertIn("v45_hc_up_gate_mix_i8_kernel", src)
+        self.assertEqual(len(EXPORTED_FUNCTIONS), 28)
+
+        self.assertEqual(resolve_cuda_arch((8, 0)), "sm_80")
+        self.assertEqual(resolve_cuda_arch((8, 6)), "sm_86")
+        self.assertEqual(resolve_cuda_arch((8, 9)), "sm_89")
+        self.assertEqual(resolve_cuda_arch((9, 0)), "sm_90a")
+        self.assertEqual(resolve_cuda_arch((10, 0)), "sm_100a")
+        self.assertEqual(resolve_cuda_arch((12, 0)), "sm_120a")
+        self.assertEqual(resolve_cuda_arch((12, 1)), "sm_121a")
 
 
 if __name__ == "__main__":
