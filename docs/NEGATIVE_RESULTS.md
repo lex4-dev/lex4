@@ -96,3 +96,26 @@ Just as importantly, we document the ideas that looked compelling on paper—or 
      * Cold-DRAM microbench confirmed `alive_mask` cuts 40-layer MoE time linearly from `16.70 ms` (`8/8` alive) down to `8.88 ms` (`3/8` alive) and `4.82 ms` (`1/8` alive), and live prose step time dropped `-6.2 ms/step` (`29.2 ms -> 23.0 ms`), lifting **100%-lossless `C2` by `+5.3–7.2%` (`161.2 -> 172.8`) and `C4` by `+2.6–9.0%` (`237.0 -> 258.3`)**.
      * **Why it stays opt-in (`LEX4_EARLY_EXIT_TAU=0` default):** On single-stream `prose`, `adapt_gear` shrinks the entire graph from `qlen=8 -> qlen=3` (saving GDN, QSA, HC, shared-expert, and `lm_head` compute that MoE-only `alive_mask` cannot skip: `18.5 ms` vs. `23.0 ms`), while on `structured` (`7.7/8` accepted) and `C8` (`T=32`, `163/256` experts saturated) capping any draft loses `-2.5%` to `-4.5%` acceptance for minimal unique-expert reduction.
 * **Measured verdict:** Do **not** ship a trained Layer-15 probe for DFlash2; keep 100%-lossless Layer-0 DFlash2 survival pruning (`LEX4_EARLY_EXIT_TAU=0.12..0.25`, `LEX4_EARLY_EXIT_MAX_T=16`) opt-in for `C2/C4` lossless concurrency workloads or fixed-depth serving without `adapt_gear`.
+
+---
+
+## 9. Test-Time Expert Expansion (`k = 8 -> k = 16`) with Eq. 4 Norm Scaling (`arXiv:2612.13386`)
+
+* **Hypothesis:** Inverting Ebing & Glavaš's Eq. 4 token-$\alpha$ norm correction (*Watch Your Norms*, EMNLP 2026, [`arXiv:2612.13386`](https://arxiv.org/abs/2612.13386)) to expand active experts on `Qwen4-35B-A3B` from stock `k = 8` to `k = 16` across all 40 MoE layers ($\tilde{w}_i = p_i / S_8$ for $i \in \text{top-}16$, keeping `top-8` un-diluted and adding ranks `9..16`) should improve reasoning accuracy while cutting chain-of-thought verbosity enough to reduce wall time.
+* **What actually happened (matched A/B on `1× DGX Spark`, `Qwen4-35B-A3B-LEX4-v3` + DFlash2):**
+
+  | Lane / Metric | Stock `k = 8` (`official_v3`) | `k = 16` Eq. 4 (`40/40` layers) | Delta |
+  |---|---:|---:|---:|
+  | **Fidelity NLL (`55,671` tokens, real text)** | **`0.91888`** (`1.3187` / `0.6113`) | `0.92881` (`1.3340` / `0.6172`) | **`+0.00993` NLL worse** (`+1.0%` PPL) |
+  | **Decode Output Gates** | **`15 / 15`** | `14 / 15` *(prose `4/5`)* | Failed prose gate |
+  | **Decode (`B=1`, Code / Prose / Struct)** | **`159.0 / 91.3 / 277.4`** tok/s | `116.3 / 70.8 / 209.6` tok/s | **`-26.9% / -22.5% / -24.5%`** |
+  | **Staggered C4 Wall Time** | **`18.56 s`** | `23.44 s` | **`+26.3%` slower** |
+  | **Concurrency (`C1 / C2 / C4 / C8` agg)** | **`126.9 / 161.2 / 237.0 / 406.1`** | `70.4 / 124.0 / 185.3 / 288.1` | **`-44.5% / -23.1% / -21.8% / -29.1%`** |
+  | **RigMark Quality (`--effort low`)** | **`10 / 12`** (`214.4 s`, `13,143` tok) | `9 / 12` (`218.4 s`, `11,969` tok) | `-1` pass, `+1.9%` wall (`-8.9%` tok) |
+  | **RigMark Quality (`--effort default`, full thinking)** | `9 / 12` (`293.9 s`, `20,358` tok) | `9 / 12` (`261.6 s`, `15,687` tok) | **`-22.9%` tok, `-11.0%` wall**, worse sub-checks |
+
+* **Why the token reduction happened — and why we did NOT ship it:**
+  1. **The CoT shortening at unconstrained thinking is real:** At `--effort default`, `k = 16` Eq. 4 cut output tokens by `-22.9%` (`20,358 -> 15,687`) and end-to-end wall time by `-11.0%` (`293.9 s -> 261.6 s`, e.g., `go-worker-pool` dropped `93.3 s / 4,624 tok -> 62.6 s / 2,631 tok`), explaining why high-effort evals sensitive to CoT timeouts can show apparent gains at `B = 32` on datacenter GPUs.
+  2. **It degraded accuracy and raw language modeling:** Held-out text NLL worsened across both short and 32K contexts (`0.91888 -> 0.92881`), prose basic gates dropped `5/5 -> 4/5`, and even at `--effort default` `k = 16` regressed strict sub-checks that stock `k = 8` passed (`go-transfer-ledger`: `acceptance: True -> False`; `security-boundary`: `json_fields: True -> False`).
+  3. **Severe GB10 throughput hit:** On a `265 GB/s` single-Spark deployment, `k = 16` compounds wider unique-expert fan-out with lower DFlash2 acceptance (trained on stock `k = 8`), costing `-22%` to `-45%` tok/s. Stock `k = 8` at `--effort low` (`10/12`, `214.4 s`, `13,143` tokens, `0.91888` NLL) strictly dominated `k = 16` at `--effort default` on every axis.
+* **Measured verdict:** Do **not** ship `k = 16` expansion in `Lex4`; keep exact stock `k = 8` routing.
