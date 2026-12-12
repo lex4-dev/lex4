@@ -433,6 +433,22 @@ class LexiconV4MoELayer:
         self.v3_prefill_v45 = (os.environ.get("LEX4_V3_PREFILL_V45", "1") != "0")
         self.v3_prefill_red_bf16 = (os.environ.get("LEX4_V3_PREFILL_RED_BF16", "1") != "0")
         self.v3_v45_min_t = int(os.environ.get("LEX4_V3_V45_MIN_T", "1024"))
+        # Physics-derived split-K lookup table for Trellis v3 decode T=0..64 (zero per-step overhead).
+        from ..physics import detect_gpu_spec, plan_decode_split_k
+
+        _dev_idx = int(device.index or 0) if device.type == "cuda" else 0
+        _gpu_spec = detect_gpu_spec(_dev_idx)
+        self._v3_sk_lut: tuple[tuple[int, int], ...] = tuple(
+            plan_decode_split_k(
+                _gpu_spec,
+                num_tokens=t,
+                num_experts=self.E,
+                top_k=self.top_k,
+                hidden_size=self.H,
+                intermediate_size=self.I,
+            )
+            for t in range(65)
+        )
         # Pre-warm CUDA extension once on layer creation (safe outside CUDA graphs!)
         self.ext = get_blackwell_mma_ext()
 
@@ -894,10 +910,9 @@ class LexiconV4MoELayer:
             # Fused warp-register FWHT-128 + 48-SM parallel out_f32 zeroing (~3.4 us!)
             self.ext.v43_rht128_bf16_zero(hidden_states, self.s_in, xr, out_f32)
             if is_trellis_v3:
-                # Micro-profiled GB10 optimum for Trellis v3:
-                #   T=1..4: (2,2) (-0.28 ms on T=3 prose); T=5..12: (2,1) (-0.10 ms on T=8 code); T>=13 (C4/C8): (1,1).
-                sk1 = 2 if (T <= 12 and (H >> 7) >= 2) else 1
-                sk2 = 2 if (T <= 4 and (self.I >> 7) >= 2) else 1
+                # Physics-derived SM-saturation split-K (GB10: T<=12 -> sk1=2, T<=4 -> sk2=2;
+                # automatically widens split-K on higher-SM GPUs like RTX 5090 / H100 / B200).
+                sk1, sk2 = self._v3_sk_lut[T]
             else:
                 # T=2..4: sk1=1 hits 98.0% DRAM roof with zero split-K write doubling & higher precision;
                 # T=1 (8 experts) and T=5..16: sk1=2 hits 99.4% DRAM roof (232.6 GB/s on GB10)!

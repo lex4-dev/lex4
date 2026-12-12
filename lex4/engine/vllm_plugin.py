@@ -1061,25 +1061,28 @@ def _install_sm121_qwen4_fast_hooks() -> None:
     if enable_qsa_fp8:
         try:
             from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as _qsa_fp8_ops
+            from ..physics import get_active_plan
 
             if not getattr(_qsa_fp8_ops, "_lex4_sm121_patched", False):
                 _qsa_fp8_ops._is_sm100_family = lambda: (
                     current_platform.is_device_capability_family(100)
                     or current_platform.is_device_capability_family(120)
                 )
-                # GB10 (SM121a) has 101 KB SMEM vs GB300's 228 KB: default (bn=64, stages=5, fused=False)
-                # takes 142.4 ms/8K-chunk; (bn=16, nw=2, stages=3, fused=True) cuts QSA prefill to 103.3 ms (-39 ms!).
+                # Derive FP8 QSA prefill tile from the active GPU's SMEM capacity (e.g. 101 KB
+                # SMEM on GB10/RTX 5090 -> bn=16, nw=2, stages=3, fused=True; 228 KB on B200/GB300
+                # -> bn=64, nw=4, stages=5, fused=False).
+                _bn, _sp, _nw, _st, _fused, _pdl = get_active_plan().qsa_fp8_prefill_tile
                 _orig_sel = _qsa_fp8_ops._select_decode_config
-                _qsa_fp8_ops._DECODE_DEFAULT_CONFIG = (16, 1, 3, True)
+                _qsa_fp8_ops._DECODE_DEFAULT_CONFIG = (_bn, _sp, _st, _fused)
 
                 def _sm121_select_decode_config(base_programs: int, selection_width: int):
                     if base_programs > 640:
-                        return (16, (selection_width + 15) // 16, 1, 2, 3, True, False)
+                        return (_bn, (selection_width + _bn - 1) // _bn, _sp, _nw, _st, _fused, _pdl)
                     return _orig_sel(base_programs, selection_width)
 
                 _qsa_fp8_ops._select_decode_config = _sm121_select_decode_config
                 _qsa_fp8_ops._lex4_sm121_patched = True
-                armed.append("qsa_fp8_sm121_pdl")
+                armed.append(f"qsa_fp8_sm121_bn{_bn}_st{_st}")
         except Exception as exc:
             print(f"[lexicon_v4] WARNING: SM121 QSA FP8 hook skipped: {exc}", flush=True)
 
@@ -1094,6 +1097,13 @@ def register():
         return None
     if flag is not None and flag != "1":
         raise ValueError(f"LEX4_ENABLED / LEXICON_V4 must be '1' or '0', got {flag!r}")
+
+    # Physics-driven zero-env-var auto-planner (respects every explicit LEX4_* override; opt-out: LEX4_AUTO_PLAN=0).
+    from ..physics import apply_auto_plan_to_env
+
+    _plan = apply_auto_plan_to_env()
+    if _plan is not None:
+        print(f"[lexicon_v4] physics planner armed {_plan.summary_line()}", flush=True)
 
     _install_sm121_cake_qsa_nvfp4_hook()
     _install_sm121_qwen4_fast_hooks()

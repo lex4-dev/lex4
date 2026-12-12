@@ -767,6 +767,77 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_estimate(args: argparse.Namespace) -> int:
+    from .physics import (
+        GPU_CATALOG,
+        detect_gpu_spec,
+        estimate_performance,
+        format_estimate_report,
+        resolve_gpu_spec,
+        resolve_model_spec,
+    )
+
+    model = resolve_model_spec(args.model, bpw_override=args.bpw)
+
+    if args.all_gpus:
+        rows = []
+        for gkey in ("gb10", "rtx5090", "rtx6000-blackwell", "rtx4090", "h100", "h200", "b200"):
+            gpu = GPU_CATALOG[gkey]
+            est = estimate_performance(
+                model,
+                gpu,
+                context=args.context,
+                gpu_mem_util=args.gpu_mem_util,
+                kv_dtype=args.kv_dtype,
+                use_dflash=not args.no_dflash,
+                vision=args.vision,
+            )
+            rows.append(est)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            return 0
+        print(f"Lex4 Physics Estimator — {model.name} (ctx={args.context or model.max_context_default:,}, kv={args.kv_dtype})\n")
+        print(
+            f"{'GPU':34s} | {'Placement':18s} | {'KV (GiB)':8s} | {'PF 32K':8s} | "
+            f"{'Code':7s} | {'Prose':7s} | {'C8 Agg':8s}"
+        )
+        print("-" * 106)
+        for est in rows:
+            g = est["gpu"]
+            mem = est["memory"]
+            tp = est["throughput"]
+            if mem["resident_expert_pct"] <= 0:
+                print(
+                    f"{g['name'][:34]:34s} | {'Needs TP>=2':18s} | {'—':>8s} | "
+                    f"{'—':>8s} | {'—':>7s} | {'—':>7s} | {'—':>8s}"
+                )
+            else:
+                place = "100% resident" if mem["fits_resident"] else f"NVMe {mem['resident_expert_pct']:.0f}%"
+                print(
+                    f"{g['name'][:34]:34s} | {place:18s} | {mem['kv_budget_gib']:8.1f} | "
+                    f"{tp['prefill_cold_tok_s']['32768']:8,.0f} | "
+                    f"{tp['decode_code_tok_s']:7.1f} | {tp['decode_prose_tok_s']:7.1f} | "
+                    f"{tp['concurrency']['8']['aggregate_tok_s']:8.1f}"
+                )
+        return 0
+
+    gpu = detect_gpu_spec() if args.gpu.strip().lower() == "auto" else resolve_gpu_spec(args.gpu)
+    est = estimate_performance(
+        model,
+        gpu,
+        context=args.context,
+        gpu_mem_util=args.gpu_mem_util,
+        kv_dtype=args.kv_dtype,
+        use_dflash=not args.no_dflash,
+        vision=args.vision,
+    )
+    if args.json:
+        print(json.dumps(est, indent=2))
+    else:
+        print(format_estimate_report(est))
+    return 0
+
+
 def cmd_encode(args: argparse.Namespace) -> int:
     print("Lex4 `.lex4` Trellis-L14 Quantizer / Encoder\n")
     print("Python API entry point: `lex4.engine.encoder` (`run_stage1_sensitivity`, `allocate_global_rd`, `run_stage2_encode`)")
@@ -855,6 +926,31 @@ def build_parser() -> argparse.ArgumentParser:
     sp_bench.add_argument("--url", default=f"http://127.0.0.1:{DEFAULT_PORT}")
     sp_bench.add_argument("--model", default="")
     sp_bench.set_defaults(func=cmd_bench)
+
+    sp_est = sub.add_parser(
+        "estimate",
+        help="Predict VRAM fit, KV headroom, tok/s, and auto-plan in <5 ms before downloading",
+    )
+    sp_est.add_argument(
+        "model",
+        nargs="?",
+        default="qwen4-35b-a3b",
+        help="Model preset (qwen4-35b-a3b, glm-5.3-flash, qwen3-235b-a22b, deepseek-v3, mixtral-8x22b) or local path/config.json",
+    )
+    sp_est.add_argument(
+        "--gpu",
+        default="auto",
+        help="Target GPU preset: auto, gb10, rtx5090, rtx6000-blackwell, rtx4090, h100, h200, b200",
+    )
+    sp_est.add_argument("--all-gpus", action="store_true", help="Print a side-by-side comparison across all catalog GPUs")
+    sp_est.add_argument("--bpw", type=float, default=None, help="Override average MoE bits-per-weight (e.g. 3.5, 4.0, 4.25)")
+    sp_est.add_argument("--context", type=int, default=None, help="Target context length in tokens (e.g. 262144, 300000)")
+    sp_est.add_argument("--kv-dtype", default="fp8", choices=["fp8", "nvfp4", "bf16"], help="KV cache dtype (default fp8)")
+    sp_est.add_argument("--gpu-mem-util", type=float, default=0.85, help="Target GPU memory utilization fraction (default 0.85)")
+    sp_est.add_argument("--no-dflash", action="store_true", help="Estimate without DFlash2 speculative decoding")
+    sp_est.add_argument("--vision", action="store_true", help="Include vision encoder memory overhead")
+    sp_est.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    sp_est.set_defaults(func=cmd_estimate)
 
     sp_enc = sub.add_parser("encode", help="Encode an MoE checkpoint to .lex4 (Trellis-L14)")
     sp_enc.add_argument("--image", default=DEFAULT_DOCKER_IMAGE)

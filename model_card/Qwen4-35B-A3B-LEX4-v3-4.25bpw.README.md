@@ -68,35 +68,29 @@ cd lex4
 docker build -f docker/Dockerfile.qwen4 -t lex4:qwen4-spark .
 ```
 
-### 2. Download the Checkpoint
+### 2. Check Fit & Speed Before Downloading (`< 5 ms`, Zero Dependencies)
+
+```bash
+python3 -m lex4.cli estimate qwen4-35b-a3b --gpu auto
+# Or compare across GPUs (GB10, RTX 5090, RTX PRO 6000, H100, H200, B200):
+python3 -m lex4.cli estimate qwen4-35b-a3b --all-gpus
+```
+
+### 3. Download the Checkpoint
 
 ```bash
 hf download Lex4-dev/Qwen4-35B-A3B-LEX4-v3-4.25bpw --local-dir ~/models/Qwen4-35B-A3B-LEX4-v3-4.25bpw
 ```
 
-### 3a. Serve (100% Apache-2.0 — Native Qwen4 MTP Speculative Decoding)
+### 4a. Serve (Zero `LEX4_*` Env Vars — Physics Auto-Planner + Native Apache-2.0 MTP)
+
+Lex4's built-in physics planner automatically detects your GPU's SM count, SMEM size, and compute capability at startup (`< 1 ms`, zero autotuning) and arms all optimal `mma_v16` paths (`v45` FP8 MMA prefill, SM121a QSA FP8 tiling, W8A16/FP8 dense, split-K, hot-vocab drafter head, and `adapt_gear`) automatically — pass `LEX4_AUTO_PLAN=0` or any explicit `LEX4_*` flag to override.
 
 ```bash
 docker run -d --name lex4-qwen4 --gpus all --ipc=host --network=host \
   --cpuset-cpus 5-9,15-19 \
   --entrypoint vllm \
   -v ~/models:/models:ro \
-  -e LEX4_PREFILL_CHUNK=8192 \
-  -e LEX4_V3_PREFILL_FP8=1 \
-  -e LEX4_V3_PREFILL_V45=1 \
-  -e LEX4_V3_PREFILL_RED_BF16=1 \
-  -e LEX4_V3_V45_MIN_T=1024 \
-  -e LEX4_SM121_HC_FUSED=1 \
-  -e LEX4_SM121_HC_I8=1 \
-  -e LEX4_SM121_HC_CUTEDSL=1 \
-  -e LEX4_SM121_QSA_TUNED=1 \
-  -e LEX4_SM121_QSA_FP8=1 \
-  -e LEX4_W8A16_DENSE=1 \
-  -e LEX4_W8A16_HC=1 \
-  -e LEX4_W8A16_SHARED_EXPERT=1 \
-  -e LEX4_PREFILL_DENSE_FP8=1 \
-  -e LEX4_PREFILL_HC_BF16=1 \
-  -e LEX4_FP8_PAD64=1 \
   -e VLLM_USE_RUST_FRONTEND=1 \
   lex4:qwen4-spark \
   serve /models/Qwen4-35B-A3B-LEX4-v3-4.25bpw \
@@ -112,9 +106,9 @@ docker run -d --name lex4-qwen4 --gpus all --ipc=host --network=host \
   --port 8000
 ```
 
-### 3b. Serve (Peak `SparkModelBench` Speed — Optional `RadixArk/Qwen4-35B-A3B-Dflash2` Drafter)
+### 4b. Serve (Peak `SparkModelBench` Speed — Optional `RadixArk/Qwen4-35B-A3B-Dflash2` Drafter)
 
-Download `RadixArk/Qwen4-35B-A3B-Dflash2` separately (`hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2`), add `-e LEX4_DFLASH_HOT_VOCAB=49152 -e LEX4_ADAPT_GEAR=1 -e LEX4_ADAPT_LOW=2 -e LEX4_ADAPT_HIGH=7 -e LEX4_ADAPT_WINDOW=12 -e LEX4_ADAPT_DOWN_RATIO=0.14 -e LEX4_ADAPT_DOWN_INSTANT=0.10 -e LEX4_ADAPT_CONFIRM_DOWN=2 -e LEX4_ADAPT_UP_RATIO=0.72 -e LEX4_ADAPT_UP_INSTANT=0.78 -e LEX4_ADAPT_CONFIRM_UP=2`, and pass:
+Download `RadixArk/Qwen4-35B-A3B-Dflash2` separately (`hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2`) and replace `--speculative-config` with (zero extra `LEX4_*` env vars needed — hot-vocab `49,152` and `adapt_gear` `2<->7` arm automatically!):
 
 ```bash
 --speculative-config '{"method":"dflash","model":"/models/Qwen4-35B-A3B-Dflash2","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,1,7],[2,2,5],[3,8,3],[9,12,2],[13,1024,1]]}'
