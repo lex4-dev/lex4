@@ -224,15 +224,27 @@ class TestHardwarePhysics(unittest.TestCase):
         self.assertIn("v45_trellis_v3_fp8_mma_128_kernel", src)
         self.assertIn("v44_trellis_v3_unique_decode_gemm", src)
         self.assertIn("v45_hc_up_gate_mix_i8_kernel", src)
-        self.assertEqual(len(EXPORTED_FUNCTIONS), 28)
+        self.assertIn("v46_pack_decode_groups_freeride_kernel", src)
+        self.assertEqual(len(EXPORTED_FUNCTIONS), 29)
 
-        self.assertEqual(resolve_cuda_arch((8, 0)), "sm_80")
-        self.assertEqual(resolve_cuda_arch((8, 6)), "sm_86")
-        self.assertEqual(resolve_cuda_arch((8, 9)), "sm_89")
-        self.assertEqual(resolve_cuda_arch((9, 0)), "sm_90a")
-        self.assertEqual(resolve_cuda_arch((10, 0)), "sm_100a")
-        self.assertEqual(resolve_cuda_arch((12, 0)), "sm_120a")
-        self.assertEqual(resolve_cuda_arch((12, 1)), "sm_121a")
+        import os
+
+        saved_env = {
+            k: os.environ.pop(k, None)
+            for k in ("LEX4_CUDA_ARCH", "LEXICON_CUDA_ARCH")
+        }
+        try:
+            self.assertEqual(resolve_cuda_arch((8, 0)), "sm_80")
+            self.assertEqual(resolve_cuda_arch((8, 6)), "sm_86")
+            self.assertEqual(resolve_cuda_arch((8, 9)), "sm_89")
+            self.assertEqual(resolve_cuda_arch((9, 0)), "sm_90a")
+            self.assertEqual(resolve_cuda_arch((10, 0)), "sm_100a")
+            self.assertEqual(resolve_cuda_arch((12, 0)), "sm_120a")
+            self.assertEqual(resolve_cuda_arch((12, 1)), "sm_121a")
+        finally:
+            for k, v in saved_env.items():
+                if v is not None:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":

@@ -54,6 +54,37 @@ def _shared_h128(device_str: str) -> torch.Tensor:
     return make_hadamard_128(torch.device(device_str), torch.bfloat16)
 
 
+_ACTIVE_DECODE_QLEN: int = 1
+_AUX_TAP_LAYERS: tuple[int, ...] = ()
+_LAST_MOE_LAYER: int = -1
+
+
+def set_active_decode_qlen(qlen: int) -> int:
+    """Set uniform decode query length (anchor stride = d + 1) for the active step or CUDA graph."""
+    global _ACTIVE_DECODE_QLEN
+    prev = _ACTIVE_DECODE_QLEN
+    _ACTIVE_DECODE_QLEN = int(qlen) if qlen and int(qlen) > 1 else 1
+    return prev
+
+
+def get_active_decode_qlen() -> int:
+    """Return the active uniform decode query length (`1` for non-speculative / mixed / prefill)."""
+    return _ACTIVE_DECODE_QLEN
+
+
+def set_model_layer_topology(
+    *,
+    last_moe_layer: int | None = None,
+    aux_tap_layers: tuple[int, ...] | None = None,
+) -> None:
+    """Record last MoE layer and speculative drafter aux tap layers for Free-Ride layer protection."""
+    global _LAST_MOE_LAYER, _AUX_TAP_LAYERS
+    if last_moe_layer is not None:
+        _LAST_MOE_LAYER = int(last_moe_layer)
+    if aux_tap_layers is not None:
+        _AUX_TAP_LAYERS = tuple(sorted({int(i) for i in aux_tap_layers}))
+
+
 class LexiconV4Workspace:
     """Shared per-device scratch workspace across all MoE layers (zero per-layer memory waste!).
 
@@ -97,6 +128,11 @@ class LexiconV4Workspace:
         self.dummy_i32 = torch.empty((1,), dtype=torch.int32, device=device)
         self.n_hit_out = torch.empty((1,), dtype=torch.int32, device=device)
         self.empty_miss = torch.empty((0,), dtype=torch.uint8, device=device)
+        # Fixed-address 64-byte alive_mask for zero-sync CUDA-graph lossless early-exit (enabled when
+        # LEX4_EARLY_EXIT_TAU > 0; empty tensor otherwise so default v43 path has zero overhead).
+        self.alive_mask_buf = torch.ones((64,), dtype=torch.uint8, device=device)
+        _ee_tau = float(os.environ.get("LEX4_EARLY_EXIT_TAU", "0") or "0")
+        self.alive_mask = self.alive_mask_buf if _ee_tau > 0.0 else self.empty_miss
         self.empty_f32 = torch.empty((0,), dtype=torch.float32, device=device)
         self.renorm_only_flags = torch.zeros((num_experts,), dtype=torch.uint8, device=device)
 
@@ -433,6 +469,17 @@ class LexiconV4MoELayer:
         self.v3_prefill_v45 = (os.environ.get("LEX4_V3_PREFILL_V45", "1") != "0")
         self.v3_prefill_red_bf16 = (os.environ.get("LEX4_V3_PREFILL_RED_BF16", "1") != "0")
         self.v3_v45_min_t = int(os.environ.get("LEX4_V3_V45_MIN_T", "1024"))
+        # Opt-in Free-Ride Coalesced Top-K for uniform speculative decode graphs (0 = disabled).
+        self.freeride_keep_k = int(os.environ.get("LEX4_FREE_RIDE_KEEP_K", "0") or "0")
+        self.freeride_max_tail_w = float(os.environ.get("LEX4_FREE_RIDE_MAX_TAIL_W", "1.0") or "1.0")
+        self.freeride_renorm = (os.environ.get("LEX4_FREE_RIDE_RENORM", "0") == "1")
+        _raw_prot = os.environ.get("LEX4_FREE_RIDE_PROTECT_LAYERS", "auto").strip().lower()
+        if _raw_prot in ("", "none", "off"):
+            self._freeride_protect_explicit: set[int] | None = set()
+        elif _raw_prot == "auto":
+            self._freeride_protect_explicit = None
+        else:
+            self._freeride_protect_explicit = {int(tok) for tok in _raw_prot.split(",") if tok.strip()}
         # Physics-derived split-K lookup table for Trellis v3 decode T=0..64 (zero per-step overhead).
         from ..physics import detect_gpu_spec, plan_decode_split_k
 
@@ -747,6 +794,19 @@ class LexiconV4MoELayer:
         finally:
             lf.close()
 
+    def _is_freeride_protected(self) -> bool:
+        """Return True if this layer must keep 100% exact top-k even during speculative decode."""
+        if self._freeride_protect_explicit is not None:
+            return self.layer_index in self._freeride_protect_explicit
+        if self.layer_index <= 1:
+            return True
+        if _LAST_MOE_LAYER >= 0 and self.layer_index >= _LAST_MOE_LAYER:
+            return True
+        for tap in _AUX_TAP_LAYERS:
+            if self.layer_index == tap - 1:
+                return True
+        return False
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -894,17 +954,45 @@ class LexiconV4MoELayer:
         ):
             st_i32 = ws.sorted_tok_i32[:M_tot]
             sw = ws.sorted_w[:M_tot]
-            self.ext.v43_pack_decode_groups(
-                ids_flat, w_flat,
-                self.e_to_tier_fc1, self.e_to_loc_fc1,
-                self.e_to_tier_fc2, self.e_to_loc_fc2,
-                miss_arg, ws.n_hit_out,
-                st_i32, sw,
-                ws.dec_u_tier_fc1, ws.dec_u_loc_fc1,
-                ws.dec_u_tier_fc2, ws.dec_u_loc_fc2,
-                ws.dec_u_m0, ws.dec_u_mlen, ws.dec_n_tasks,
-                self.E, K_top,
+            qlen = _ACTIVE_DECODE_QLEN
+            eff_keep_k = 0 if self._is_freeride_protected() else self.freeride_keep_k
+            has_alive_mask = ws.alive_mask.numel() > 0
+            use_freeride = (
+                (eff_keep_k > 0 or has_alive_mask)
+                and not exact_no_miss
+                and wave_accum_f32 is None
+                and K_top <= 16
+                and qlen >= 2
+                and T >= qlen
+                and (T % qlen == 0)
+                and hasattr(self.ext, "v46_pack_decode_groups_freeride")
             )
+            if use_freeride:
+                self.ext.v46_pack_decode_groups_freeride(
+                    ids_flat, w_flat,
+                    self.e_to_tier_fc1, self.e_to_loc_fc1,
+                    self.e_to_tier_fc2, self.e_to_loc_fc2,
+                    miss_arg, ws.n_hit_out,
+                    st_i32, sw,
+                    ws.dec_u_tier_fc1, ws.dec_u_loc_fc1,
+                    ws.dec_u_tier_fc2, ws.dec_u_loc_fc2,
+                    ws.dec_u_m0, ws.dec_u_mlen, ws.dec_n_tasks,
+                    ws.alive_mask,
+                    self.E, K_top, qlen,
+                    eff_keep_k, self.freeride_max_tail_w, self.freeride_renorm,
+                )
+            else:
+                self.ext.v43_pack_decode_groups(
+                    ids_flat, w_flat,
+                    self.e_to_tier_fc1, self.e_to_loc_fc1,
+                    self.e_to_tier_fc2, self.e_to_loc_fc2,
+                    miss_arg, ws.n_hit_out,
+                    st_i32, sw,
+                    ws.dec_u_tier_fc1, ws.dec_u_loc_fc1,
+                    ws.dec_u_tier_fc2, ws.dec_u_loc_fc2,
+                    ws.dec_u_m0, ws.dec_u_mlen, ws.dec_n_tasks,
+                    self.E, K_top,
+                )
             xr = ws.dec_xr_bf16[:T]
             out_f32 = ws.dec_out_f32[:T]
             # Fused warp-register FWHT-128 + 48-SM parallel out_f32 zeroing (~3.4 us!)

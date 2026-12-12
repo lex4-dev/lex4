@@ -22,7 +22,7 @@ from .symvq_legacy import SYMVQ_LEGACY_SRC
 from .trellis_v2_ops import TRELLIS_V2_OPS_SRC
 from .trellis_v3 import TRELLIS_V3_SRC
 
-KERNEL_ABI_VERSION = "mma_v17"
+KERNEL_ABI_VERSION = "mma_v18"
 
 EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v4_mma_forward",
@@ -32,6 +32,7 @@ EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v42_trellis_mma_forward",
     "v42_trellis_unified_decode_gemv",
     "v43_pack_decode_groups",
+    "v46_pack_decode_groups_freeride",
     "v43_rht128_bf16_zero",
     "v43_swiglu_rht128_bf16_sk",
     "v43_rht128_quant_fp8_1pass",
@@ -130,6 +131,18 @@ void v43_pack_decode_groups(
     torch::Tensor u_tier_fc2, torch::Tensor u_loc_fc2,
     torch::Tensor u_m0, torch::Tensor u_mlen, torch::Tensor n_tasks_out,
     int E, int top_k);
+
+void v46_pack_decode_groups_freeride(
+    torch::Tensor topk_ids, torch::Tensor topk_w,
+    torch::Tensor e_to_tier_fc1, torch::Tensor e_to_loc_fc1,
+    torch::Tensor e_to_tier_fc2, torch::Tensor e_to_loc_fc2,
+    torch::Tensor miss_flags, torch::Tensor n_hit_out,
+    torch::Tensor sorted_tok, torch::Tensor sorted_w,
+    torch::Tensor u_tier_fc1, torch::Tensor u_loc_fc1,
+    torch::Tensor u_tier_fc2, torch::Tensor u_loc_fc2,
+    torch::Tensor u_m0, torch::Tensor u_mlen, torch::Tensor n_tasks_out,
+    torch::Tensor alive_mask,
+    int E, int top_k, int anchor_stride, int keep_k, double max_tail_w, bool renorm_freeride);
 
 void v43_rht128_bf16_zero(
     torch::Tensor x, torch::Tensor s_in, torch::Tensor out, torch::Tensor zero_f32);

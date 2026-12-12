@@ -416,6 +416,7 @@ def _build_classes():
         LexiconV4Workspace,
         load_lex4_manifest,
         release_pinned_staging,
+        set_model_layer_topology,
     )
 
     logger = init_logger(__name__)
@@ -685,6 +686,7 @@ def _build_classes():
             _STATE["total_bytes"] += int(l_entry.get("total_bytes", 0)) // tp
             total_l = len(manifest["layers"])
             if _STATE["loaded_layers"] == total_l:
+                set_model_layer_topology(last_moe_layer=_STATE["last_layer"])
                 release_pinned_staging()
             _trim_host_memory(empty_cuda=(_STATE["loaded_layers"] == total_l))
             if _STATE["loaded_layers"] == total_l:
@@ -842,8 +844,11 @@ def _install_qwen4_dflash_hooks() -> None:
         return out
 
     def _v4_set_model_aux_layers(self, layers: tuple[int, ...]) -> None:
+        from .runtime import set_model_layer_topology
+
         layer_tuple = tuple(sorted(set(int(i) for i in layers)))
         self.aux_hidden_state_layers = layer_tuple
+        set_model_layer_topology(aux_tap_layers=layer_tuple)
         self._lex4_aux_buf = None
         for idx in layer_tuple:
             if not (self.start_layer <= idx < self.end_layer):
@@ -1090,6 +1095,78 @@ def _install_sm121_qwen4_fast_hooks() -> None:
         print(f"[lexicon_v4] SM121a Qwen4 fast hooks armed: {', '.join(armed)}", flush=True)
 
 
+def _install_decode_qlen_capture_hook() -> None:
+    """Propagate exact uniform speculative decode query length into FULL CUDA graph captures.
+
+    During `ModelCudaGraphManager.capture`, each `CUDAGraphMode.FULL` descriptor with a non-None
+    `uniform_token_count = q` is guaranteed by vLLM's `_is_compatible` dispatch contract to only
+    replay uniform decode batches where token `t % q == 0` is an exact anchor token and
+    `t % q != 0` are speculative draft tokens. Varlen, piecewise, and prefill graphs see `q = 1`
+    (100% exact top-k). Zero per-step runtime overhead after graph capture.
+    """
+    try:
+        from vllm.config import CUDAGraphMode
+        from vllm.v1.worker.gpu import cudagraph_utils as _cgu
+        from .runtime import set_active_decode_qlen
+    except Exception:
+        return
+
+    _mgr_base = _cgu.CudaGraphManager
+    _mgr_model = _cgu.ModelCudaGraphManager
+    if getattr(_mgr_base, "_lex4_qlen_capture", False):
+        return
+
+    _orig_cap = _mgr_base.capture
+
+    def _v4_qlen_capture(self, create_forward_fn, *args, **kwargs):
+        if not isinstance(self, _mgr_model):
+            return _orig_cap(self, create_forward_fn, *args, **kwargs)
+
+        captured_freeride: list[tuple[int, int]] = []
+        keep_k = int(os.environ.get("LEX4_FREE_RIDE_KEEP_K", "0") or "0")
+        ee_tau = float(os.environ.get("LEX4_EARLY_EXIT_TAU", "0") or "0")
+
+        def _wrapped_create(desc, warmup):
+            is_full_spec = (
+                desc.cg_mode == CUDAGraphMode.FULL
+                and desc.uniform_token_count is not None
+                and int(desc.uniform_token_count) >= 2
+            )
+            qlen = int(desc.uniform_token_count) if is_full_spec else 1
+            if is_full_spec and not warmup and (keep_k > 0 or ee_tau > 0.0):
+                captured_freeride.append((int(desc.num_tokens), qlen))
+            fn = create_forward_fn(desc, warmup)
+
+            def _wrapped_fwd(cg_mode):
+                prev = set_active_decode_qlen(qlen if is_full_spec else 1)
+                try:
+                    return fn(cg_mode)
+                finally:
+                    set_active_decode_qlen(prev)
+
+            return _wrapped_fwd
+
+        res = _orig_cap(self, _wrapped_create, *args, **kwargs)
+        if (keep_k > 0 or ee_tau > 0.0) and captured_freeride:
+            prot_layers = sorted(
+                rtl.layer_index
+                for rtl, _ in _STATE.get("all_routers", ())
+                if rtl._is_freeride_protected()
+            )
+            max_tw = os.environ.get("LEX4_FREE_RIDE_MAX_TAIL_W", "1.0")
+            renorm = os.environ.get("LEX4_FREE_RIDE_RENORM", "0")
+            print(
+                f"[lexicon_v4] v46 decode packer captured on {len(captured_freeride)} FULL spec graphs "
+                f"(keep_k={keep_k}, ee_tau={ee_tau}, max_tail_w={max_tw}, renorm={renorm}, "
+                f"protected_layers={prot_layers}, sample_shapes={captured_freeride[:8]})",
+                flush=True,
+            )
+        return res
+
+    _mgr_base.capture = _v4_qlen_capture
+    _mgr_base._lex4_qlen_capture = True
+
+
 def register():
     """vLLM general plugin entry point: transparently route `.lex4` MoE layers to LexiconV4MoEMethod."""
     flag = env_opt("LEX4_ENABLED", "LEXICON_V4")
@@ -1108,6 +1185,11 @@ def register():
     _install_sm121_cake_qsa_nvfp4_hook()
     _install_sm121_qwen4_fast_hooks()
     _install_qwen4_dflash_hooks()
+    _install_decode_qlen_capture_hook()
+
+    from . import early_exit
+
+    early_exit.install_hooks(_STATE)
 
     from . import w8a16_dense
 

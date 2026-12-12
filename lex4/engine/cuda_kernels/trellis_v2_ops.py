@@ -925,6 +925,221 @@ __global__ void v43_pack_decode_groups_kernel(
     }
 }
 
+__global__ void v46_pack_decode_groups_freeride_kernel(
+    const int32_t* __restrict__ topk_ids,
+    const float*   __restrict__ topk_w,
+    const int32_t* __restrict__ e_to_tier_fc1,
+    const int32_t* __restrict__ e_to_loc_fc1,
+    const int32_t* __restrict__ e_to_tier_fc2,
+    const int32_t* __restrict__ e_to_loc_fc2,
+    uint8_t*       __restrict__ miss_flags,
+    int32_t*       __restrict__ n_hit_out,
+    int32_t*       __restrict__ sorted_tok,
+    float*         __restrict__ sorted_w,
+    int32_t*       __restrict__ u_tier_fc1,
+    int32_t*       __restrict__ u_loc_fc1,
+    int32_t*       __restrict__ u_tier_fc2,
+    int32_t*       __restrict__ u_loc_fc2,
+    int32_t*       __restrict__ u_m0,
+    int32_t*       __restrict__ u_mlen,
+    int32_t*       __restrict__ n_tasks_out,
+    const uint8_t* __restrict__ alive_mask,
+    int M_tot, int E, int top_k, int u_cap,
+    int anchor_stride, int keep_k, float max_tail_w, bool renorm_freeride)
+{
+    constexpr int MAX_E = 2048;
+    constexpr int MAX_T = 64;
+    constexpr int MAX_K = 16;
+    __shared__ int32_t smem_cnt[MAX_E];
+    __shared__ int32_t smem_off[MAX_E];
+    __shared__ int32_t smem_cur[MAX_E];
+    __shared__ uint8_t smem_mand[MAX_E];
+    __shared__ uint8_t smem_keep[MAX_T * MAX_K];
+    __shared__ float   smem_renorm[MAX_T];
+    __shared__ int32_t warp_c_sum[8];
+    __shared__ int32_t bkt_cnt[4];
+    __shared__ int32_t bkt_cur[4];
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int T_tok = (top_k > 0) ? (M_tot / top_k) : 0;
+
+    for (int e = tid; e < E; e += 256) {
+        smem_cnt[e] = 0;
+        smem_mand[e] = 0;
+    }
+    if (tid < 4) bkt_cnt[tid] = 0;
+    __syncthreads();
+
+    int e_loc[MAX_K];
+    float w_loc[MAX_K];
+    uint8_t k_flag[MAX_K];
+    bool is_anchor = true;
+    bool is_alive = false;
+    float w_all = 0.0f;
+
+    // Pass 1: Identify mandatory experts (all slots of anchor tokens + top keep_k and
+    // weight-rescued slots of alive speculative draft tokens) and mark smem_mand[e] = 1.
+    if (tid < T_tok) {
+        int base = tid * top_k;
+        is_anchor = (anchor_stride <= 1) || ((tid % anchor_stride) == 0);
+        is_alive = is_anchor || (alive_mask == nullptr) || (alive_mask[tid] != 0);
+        for (int k = 0; k < top_k; ++k) {
+            k_flag[k] = 0;
+            e_loc[k] = -1;
+            w_loc[k] = 0.0f;
+        }
+        if (!is_alive) {
+            for (int k = 0; k < top_k; ++k) smem_keep[base + k] = 0;
+            smem_renorm[tid] = 0.0f;
+        } else {
+            for (int k = 0; k < top_k; ++k) {
+                int e = topk_ids[base + k];
+                float w = topk_w[base + k];
+                e_loc[k] = e;
+                w_loc[k] = w;
+                w_all += w;
+                if (miss_flags != nullptr && e >= 0 && e < E) {
+                    if (e_to_loc_fc1[e] < 0) miss_flags[e] = 2;
+                }
+            }
+            if (is_anchor || keep_k <= 0 || keep_k >= top_k) {
+                for (int k = 0; k < top_k; ++k) {
+                    int e = e_loc[k];
+                    if (e >= 0 && e < E && e_to_loc_fc1[e] >= 0) {
+                        k_flag[k] = 1;
+                        smem_mand[e] = 1;
+                        if (miss_flags != nullptr) miss_flags[e] = 1;
+                    }
+                }
+            } else {
+                // Register rank selection (never assumes router topk_w is pre-sorted).
+                int n_pick = min(keep_k, top_k);
+                for (int p = 0; p < n_pick; ++p) {
+                    int best_k = -1;
+                    float best_w = 0.0f;
+                    for (int k = 0; k < top_k; ++k) {
+                        int e = e_loc[k];
+                        if (!k_flag[k] && e >= 0 && e < E && e_to_loc_fc1[e] >= 0) {
+                            if (best_k < 0 || w_loc[k] > best_w) {
+                                best_w = w_loc[k];
+                                best_k = k;
+                            }
+                        }
+                    }
+                    if (best_k >= 0) {
+                        k_flag[best_k] = 1;
+                        smem_mand[e_loc[best_k]] = 1;
+                        if (miss_flags != nullptr) miss_flags[e_loc[best_k]] = 1;
+                    }
+                }
+                // Optional weight-threshold rescue for high-mass tail slots.
+                for (int k = 0; k < top_k; ++k) {
+                    int e = e_loc[k];
+                    if (!k_flag[k] && e >= 0 && e < E && e_to_loc_fc1[e] >= 0 && w_loc[k] >= max_tail_w) {
+                        k_flag[k] = 1;
+                        smem_mand[e] = 1;
+                        if (miss_flags != nullptr) miss_flags[e] = 1;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: Free-Ride promotion — any draft tail slot whose expert is already mandatory
+    // rides along at 0 extra DRAM bytes (exact unscaled weight); unshared weak tails drop.
+    if (tid < T_tok && is_alive) {
+        int base = tid * top_k;
+        float w_kept = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            int e = e_loc[k];
+            bool valid = (e >= 0 && e < E && e_to_loc_fc1[e] >= 0);
+            if (valid && !k_flag[k] && smem_mand[e] != 0) {
+                k_flag[k] = 1;
+                if (miss_flags != nullptr) miss_flags[e] = 1;
+            }
+            smem_keep[base + k] = k_flag[k];
+            if (k_flag[k]) {
+                w_kept += w_loc[k];
+                atomicAdd(&smem_cnt[e], 1);
+            }
+        }
+        if (is_anchor) {
+            smem_renorm[tid] = (miss_flags != nullptr) ? ((w_kept > 1e-7f) ? (w_all / w_kept) : 0.0f) : 1.0f;
+        } else if (renorm_freeride || miss_flags != nullptr) {
+            smem_renorm[tid] = (w_kept > 1e-7f) ? (w_all / w_kept) : 0.0f;
+        } else {
+            smem_renorm[tid] = 1.0f;
+        }
+    }
+    __syncthreads();
+
+    // Pass 3: Prefix-sum, 4-bucket task packing, and scatter over kept slots only.
+    int base_c = 0;
+    for (int blk = 0; blk < E; blk += 256) {
+        int e = blk + tid;
+        int c = (e < E) ? smem_cnt[e] : 0;
+        if (c > 0) {
+            for (int off = 0; off < c; off += 8) {
+                int ml = min(8, c - off);
+                int b = (ml >= 5) ? 0 : ((ml >= 3) ? 1 : ((ml == 2) ? 2 : 3));
+                atomicAdd(&bkt_cnt[b], 1);
+            }
+        }
+        int vc = c;
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) { int sc = __shfl_up_sync(0xFFFFFFFFu, vc, d); if (lane >= d) vc += sc; }
+        if (lane == 31) warp_c_sum[warp] = vc;
+        __syncthreads();
+        if (warp == 0) {
+            int wc = (lane < 8) ? warp_c_sum[lane] : 0;
+            #pragma unroll
+            for (int d = 1; d < 8; d <<= 1) { int sc = __shfl_up_sync(0xFFFFFFFFu, wc, d); if (lane >= d) wc += sc; }
+            if (lane < 8) warp_c_sum[lane] = wc;
+        }
+        __syncthreads();
+        int w_base_c = base_c + ((warp > 0) ? warp_c_sum[warp - 1] : 0);
+        if (e < E) { smem_off[e] = w_base_c + (vc - c); smem_cur[e] = smem_off[e]; }
+        base_c += warp_c_sum[7];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        int acc = 0;
+        for (int b = 0; b < 4; ++b) { bkt_cur[b] = acc; acc += bkt_cnt[b]; }
+        n_tasks_out[0] = acc;
+        if (n_hit_out != nullptr) n_hit_out[0] = base_c;
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < M_tot; idx += 256) {
+        if (smem_keep[idx]) {
+            int e = topk_ids[idx];
+            int pos = atomicAdd(&smem_cur[e], 1);
+            int tok = idx / top_k;
+            sorted_tok[pos] = tok;
+            sorted_w[pos]   = topk_w[idx] * smem_renorm[tok];
+        }
+    }
+    for (int e = tid; e < E; e += 256) {
+        int c = smem_cnt[e];
+        if (c > 0) {
+            int s = smem_off[e];
+            int t1 = e_to_tier_fc1[e], l1 = e_to_loc_fc1[e];
+            int t2 = e_to_tier_fc2[e], l2 = e_to_loc_fc2[e];
+            for (int off = 0; off < c; off += 8) {
+                int ml = min(8, c - off);
+                int b = (ml >= 5) ? 0 : ((ml >= 3) ? 1 : ((ml == 2) ? 2 : 3));
+                int u = atomicAdd(&bkt_cur[b], 1);
+                if (u < u_cap) {
+                    u_tier_fc1[u] = t1; u_loc_fc1[u] = l1;
+                    u_tier_fc2[u] = t2; u_loc_fc2[u] = l2;
+                    u_m0[u] = s + off; u_mlen[u] = ml;
+                }
+            }
+        }
+    }
+}
+
 template <int B_STEP, int M_BLK>
 __device__ __forceinline__ void trellis_dot128_zspill_v43(
     const uint64_t (*smem_B_buf)[128], int rn,
@@ -1448,6 +1663,41 @@ void v43_pack_decode_groups(
         u_m0.data_ptr<int32_t>(), u_mlen.data_ptr<int32_t>(),
         n_tasks_out.data_ptr<int32_t>(),
         (int)topk_ids.numel(), E, top_k, (int)u_tier_fc1.size(0));
+}
+
+void v46_pack_decode_groups_freeride(
+    torch::Tensor topk_ids, torch::Tensor topk_w,
+    torch::Tensor e_to_tier_fc1, torch::Tensor e_to_loc_fc1,
+    torch::Tensor e_to_tier_fc2, torch::Tensor e_to_loc_fc2,
+    torch::Tensor miss_flags, torch::Tensor n_hit_out,
+    torch::Tensor sorted_tok, torch::Tensor sorted_w,
+    torch::Tensor u_tier_fc1, torch::Tensor u_loc_fc1,
+    torch::Tensor u_tier_fc2, torch::Tensor u_loc_fc2,
+    torch::Tensor u_m0, torch::Tensor u_mlen, torch::Tensor n_tasks_out,
+    torch::Tensor alive_mask,
+    int E, int top_k, int anchor_stride, int keep_k, double max_tail_w, bool renorm_freeride)
+{
+    int M_tot = (int)topk_ids.numel();
+    int T_tok = (top_k > 0) ? (M_tot / top_k) : 0;
+    TORCH_CHECK(T_tok <= 64 && top_k <= 16 && E <= 2048,
+                "v46_pack_decode_groups_freeride requires T<=64, top_k<=16, E<=2048");
+    auto stream = at::cuda::getCurrentCUDAStream();
+    uint8_t* mf_p = resolve_miss_ptr(miss_flags);
+    int32_t* nh_p = (n_hit_out.numel() > 0) ? n_hit_out.data_ptr<int32_t>() : nullptr;
+    const uint8_t* am_p = (alive_mask.numel() > 0) ? alive_mask.data_ptr<uint8_t>() : nullptr;
+    v46_pack_decode_groups_freeride_kernel<<<1, 256, 0, stream>>>(
+        topk_ids.data_ptr<int32_t>(), topk_w.data_ptr<float>(),
+        e_to_tier_fc1.data_ptr<int32_t>(), e_to_loc_fc1.data_ptr<int32_t>(),
+        e_to_tier_fc2.data_ptr<int32_t>(), e_to_loc_fc2.data_ptr<int32_t>(),
+        mf_p, nh_p,
+        sorted_tok.data_ptr<int32_t>(), sorted_w.data_ptr<float>(),
+        u_tier_fc1.data_ptr<int32_t>(), u_loc_fc1.data_ptr<int32_t>(),
+        u_tier_fc2.data_ptr<int32_t>(), u_loc_fc2.data_ptr<int32_t>(),
+        u_m0.data_ptr<int32_t>(), u_mlen.data_ptr<int32_t>(),
+        n_tasks_out.data_ptr<int32_t>(),
+        am_p,
+        M_tot, E, top_k, (int)u_tier_fc1.size(0),
+        anchor_stride, keep_k, (float)max_tail_w, renorm_freeride);
 }
 
 void v43_rht128_bf16_zero(
