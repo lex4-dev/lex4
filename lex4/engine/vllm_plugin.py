@@ -1001,7 +1001,7 @@ def _install_sm121_qwen4_fast_hooks() -> None:
                 def _sm121_up_gate_mix(self_hc, lowrank, xn):
                     up_mod = self_hc.input_mix_weight_up
                     m = int(xn.shape[0])
-                    if enable_hc_i8 and 1 <= m <= 12 and self_hc.hc_count == 4:
+                    if enable_hc_i8 and 1 <= m <= 16 and self_hc.hc_count == 4:
                         w_i8 = getattr(up_mod, "lex4_w_i8", None)
                         w_sc = getattr(up_mod, "lex4_w_sc", None)
                         if (
@@ -1043,6 +1043,32 @@ def _install_sm121_qwen4_fast_hooks() -> None:
                     return _orig_up(self_hc, lowrank, xn)
 
                 _hc_mod.GatedResidual._up_gate_mix = _sm121_up_gate_mix
+                if env_get("LEX4_HC_FP8_PREFILL", "LEXICON_HC_FP8_PREFILL", "0") == "1":
+                    from .hc_fast import hc_fp8_prefill_forward
+
+                    _orig_hc_cam = _hc_mod.GatedResidual.combine_and_mix
+                    _orig_hc_mix = _hc_mod.GatedResidual.mix
+
+                    def _sm121_hc_combine_and_mix(self_hc, hidden_states, prev_block_output, prev_injection):
+                        fast = hc_fp8_prefill_forward(
+                            self_hc, hidden_states, prev_block_output, prev_injection, is_combine=True
+                        )
+                        if fast is not None:
+                            return fast
+                        return _orig_hc_cam(self_hc, hidden_states, prev_block_output, prev_injection)
+
+                    def _sm121_hc_mix(self_hc, hidden_states):
+                        fast = hc_fp8_prefill_forward(
+                            self_hc, hidden_states, None, None, is_combine=False
+                        )
+                        if fast is not None:
+                            return fast
+                        return _orig_hc_mix(self_hc, hidden_states)
+
+                    _hc_mod.GatedResidual.combine_and_mix = _sm121_hc_combine_and_mix
+                    _hc_mod.GatedResidual.mix = _sm121_hc_mix
+                    armed.append("hc_fp8_prefill")
+
                 _hc_mod.GatedResidual._lex4_sm121_hc_patched = True
                 armed.append(
                     ("hc_i8_m1_12+" if enable_hc_i8 else "")
@@ -1086,6 +1112,23 @@ def _install_sm121_qwen4_fast_hooks() -> None:
                     return _orig_sel(base_programs, selection_width)
 
                 _qsa_fp8_ops._select_decode_config = _sm121_select_decode_config
+                if env_get("LEX4_QSA_GROUPED_PREFILL", "LEXICON_QSA_GROUPED_PREFILL", "0") == "1":
+                    from .qsa_grouped import qsa_grouped_fp8_prefill
+
+                    _orig_qsa_decode = _qsa_fp8_ops.qsa_sparse_paged_decode
+
+                    def _sm121_qsa_decode_or_grouped(
+                        q, k_cache, v_cache, block_ids, positions, block_table, token_to_req,
+                        out, output_gate, softmax_scale, output_scale, compress_ratio,
+                    ):
+                        return qsa_grouped_fp8_prefill(
+                            q, k_cache, v_cache, block_ids, positions, block_table, token_to_req,
+                            out, output_gate, softmax_scale, output_scale, compress_ratio,
+                            fallback_fn=_orig_qsa_decode,
+                        )
+
+                    _qsa_fp8_ops.qsa_sparse_paged_decode = _sm121_qsa_decode_or_grouped
+                    armed.append("qsa_grouped_g8_fp8")
                 _qsa_fp8_ops._lex4_sm121_patched = True
                 armed.append(f"qsa_fp8_sm121_bn{_bn}_st{_st}")
         except Exception as exc:
@@ -1412,6 +1455,9 @@ def register():
         cfg_cls._lexicon_v4 = True
         patched.append(cfg_cls.__name__)
 
+    from .ple_quant import install_ple_quant_hook
+
+    install_ple_quant_hook()
     if patched:
         print(f"[lexicon_v4] universal plugin registered on {patched} (auto-detects lex4-manifest.json)", flush=True)
 

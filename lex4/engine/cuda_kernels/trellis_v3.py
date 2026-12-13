@@ -1029,4 +1029,111 @@ void v45_trellis_v3_fp8_mma_forward(
     else TORCH_CHECK(false, "Invalid v45 trellis v3 fp8 tier=", tier);
 }
 
+namespace {
+
+template <int B_STEP>
+__global__ void __launch_bounds__(128, 2)
+v46_trellis_v3_dequant_bf16_kernel(
+    const uint64_t* __restrict__ p0_ptr,   // [E_t, K128, B_STEP, N]
+    const __half*   __restrict__ wsc_ptr,  // [E_t, N]
+    const float*    __restrict__ glut_ptr, // [256]
+    __nv_bfloat16*  __restrict__ out_ptr,  // [E_t, N, K]
+    int N, int K)
+{
+    constexpr int W32 = 2 * B_STEP;
+    constexpr uint32_t MULT = 0xD1342543u;
+    constexpr uint32_t ADD  = 0x9E3779B1u;
+
+    const int n0   = blockIdx.x * 128;
+    const int k128 = blockIdx.y;
+    const int e    = blockIdx.z;
+    const int tid  = threadIdx.x;
+    const int gn   = n0 + tid;
+    const int K128 = K >> 7;
+
+    __shared__ float smem_glut[256];
+    __shared__ alignas(16) __nv_bfloat16 smem_tile[128][136];
+    smem_glut[tid]       = glut_ptr[tid];
+    smem_glut[tid + 128] = glut_ptr[tid + 128];
+    __syncthreads();
+
+    if (gn < N) {
+        const float wsc = __half2float(wsc_ptr[(int64_t)e * N + gn]);
+        const uint64_t* p0_k = p0_ptr + ((int64_t)e * K128 + k128) * B_STEP * N;
+        uint64_t q[B_STEP];
+        #pragma unroll
+        for (int j = 0; j < B_STEP; ++j) {
+            q[j] = p0_k[(int64_t)j * N + gn];
+        }
+        uint32_t w_lo = static_cast<uint32_t>(q[0]);
+        uint32_t w_hi = static_cast<uint32_t>(q[0] >> 32);
+        int cur_wi = 0;
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) {
+            const int t = 63 - i;
+            const int bit_off = i * B_STEP;
+            const int wi = bit_off >> 5;
+            const int sh = bit_off & 31;
+            if (wi != cur_wi) {
+                w_lo = w_hi;
+                if ((wi + 1) < W32) {
+                    int j = (wi + 1) >> 1;
+                    w_hi = (((wi + 1) & 1) == 0)
+                        ? static_cast<uint32_t>(q[j])
+                        : static_cast<uint32_t>(q[j] >> 32);
+                } else {
+                    w_hi = 0u;
+                }
+                cur_wi = wi;
+            }
+            uint32_t s = __funnelshift_r(w_lo, w_hi, sh) & 0x3FFFu;
+            uint32_t u = s * MULT + ADD;
+            float w0 = smem_glut[u >> 24] * wsc;
+            float w1 = smem_glut[(u >> 16) & 0xFFu] * wsc;
+            smem_tile[tid][t * 2 + 0] = __float2bfloat16(w0);
+            smem_tile[tid][t * 2 + 1] = __float2bfloat16(w1);
+        }
+    }
+    __syncthreads();
+
+    // 128 rows x 16 uint4s (128 bf16) = 2048 coalesced 16-byte stores
+    const int k_off = k128 << 7;
+    const int64_t out_e_base = (int64_t)e * N * K;
+    #pragma unroll
+    for (int c = tid; c < 2048; c += 128) {
+        int r = c >> 4;
+        int col8 = (c & 15) << 3;
+        int row_g = n0 + r;
+        if (row_g < N) {
+            uint4 v = *reinterpret_cast<const uint4*>(&smem_tile[r][col8]);
+            *reinterpret_cast<uint4*>(out_ptr + out_e_base + (int64_t)row_g * K + k_off + col8) = v;
+        }
+    }
+}
+
+} // namespace
+
+void v46_trellis_v3_dequant_bf16(
+    torch::Tensor p0, torch::Tensor w_sc, torch::Tensor g_lut_f32,
+    torch::Tensor out_bf16, int tier, int N, int K)
+{
+    int E_t = static_cast<int>(out_bf16.size(0));
+    if (E_t <= 0 || N <= 0 || K <= 0) return;
+    TORCH_CHECK(K % 128 == 0, "v46_trellis_v3_dequant_bf16 requires K % 128 == 0");
+    auto stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid((N + 127) / 128, K >> 7, E_t);
+    const uint64_t* p0p = reinterpret_cast<const uint64_t*>(p0.data_ptr());
+    const __half*   wsp = reinterpret_cast<const __half*>(w_sc.data_ptr());
+    const float*    glp = g_lut_f32.data_ptr<float>();
+    __nv_bfloat16*  op  = reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr());
+    if (tier == 0)      v46_trellis_v3_dequant_bf16_kernel<4><<<grid, 128, 0, stream>>>(p0p, wsp, glp, op, N, K);
+    else if (tier == 1) v46_trellis_v3_dequant_bf16_kernel<5><<<grid, 128, 0, stream>>>(p0p, wsp, glp, op, N, K);
+    else if (tier == 2) v46_trellis_v3_dequant_bf16_kernel<6><<<grid, 128, 0, stream>>>(p0p, wsp, glp, op, N, K);
+    else if (tier == 3) v46_trellis_v3_dequant_bf16_kernel<7><<<grid, 128, 0, stream>>>(p0p, wsp, glp, op, N, K);
+    else if (tier == 4) v46_trellis_v3_dequant_bf16_kernel<8><<<grid, 128, 0, stream>>>(p0p, wsp, glp, op, N, K);
+    else if (tier == 5) v46_trellis_v3_dequant_bf16_kernel<9><<<grid, 128, 0, stream>>>(p0p, wsp, glp, op, N, K);
+    else if (tier == 6) v46_trellis_v3_dequant_bf16_kernel<10><<<grid, 128, 0, stream>>>(p0p, wsp, glp, op, N, K);
+    else TORCH_CHECK(false, "Invalid v46_trellis_v3_dequant_bf16 tier=", tier);
+}
+
 """

@@ -225,7 +225,13 @@ class TestHardwarePhysics(unittest.TestCase):
         self.assertIn("v44_trellis_v3_unique_decode_gemm", src)
         self.assertIn("v45_hc_up_gate_mix_i8_kernel", src)
         self.assertIn("v46_pack_decode_groups_freeride_kernel", src)
-        self.assertEqual(len(EXPORTED_FUNCTIONS), 29)
+        self.assertIn("v46_trellis_v3_dequant_bf16_kernel", src)
+        self.assertIn("v46_hc_combine_norm_fp8_h2048_kernel", src)
+        self.assertIn("v46_w8a8_gemv_dp4a_kernel", src)
+        self.assertIn("v46_w4a8_gemv_dp4a_kernel", src)
+        self.assertIn("v46_qsa_build_group_union_kernel", src)
+        self.assertIn("v47_lmhead_2stage_exact", src)
+        self.assertEqual(len(EXPORTED_FUNCTIONS), 39)
 
         import os
 

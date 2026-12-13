@@ -17,12 +17,14 @@ import functools
 import os
 
 from .dense_w8a16 import DENSE_W8A16_SRC
+from .lmhead_2stage import LMHEAD_2STAGE_SRC
 from .ptx_primitives import PTX_PRIMITIVES_SRC
+from .qsa_prefill import QSA_PREFILL_SRC
 from .symvq_legacy import SYMVQ_LEGACY_SRC
 from .trellis_v2_ops import TRELLIS_V2_OPS_SRC
 from .trellis_v3 import TRELLIS_V3_SRC
 
-KERNEL_ABI_VERSION = "mma_v18"
+KERNEL_ABI_VERSION = "mma_v21"
 
 EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v4_mma_forward",
@@ -45,6 +47,7 @@ EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v44_trellis_v3_bf16_mma_forward",
     "v44_trellis_v3_fp8_mma_forward",
     "v45_trellis_v3_fp8_mma_forward",
+    "v46_trellis_v3_dequant_bf16",
     "v44_build_tier_tasks_inv",
     "v44_w8a16_gemv_coop",
     "v44_fp8_gemv_coop",
@@ -54,6 +57,15 @@ EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v44_gather_reduce_bf16",
     "v44_w8a16_dequant_bf16",
     "v45_hc_up_gate_mix_i8",
+    "v46_hc_combine_norm_fp8",
+    "v46_hc_silu_quant_fp8",
+    "v46_w8a8_gemv_dp4a",
+    "v46_quant_bf16_to_i8_sum32",
+    "v46_w4a8_gemv_dp4a",
+    "v47_quant_bf16_to_i8_sum16",
+    "v47_w4a8_asym16_gemv_dp4a",
+    "v46_qsa_build_group_union",
+    "v47_lmhead_2stage_exact",
 )
 
 CPP_DECLARATIONS = """
@@ -241,6 +253,65 @@ void v44_w8a16_dequant_bf16(torch::Tensor w_i8, torch::Tensor w_sc, torch::Tenso
 
 void v45_hc_up_gate_mix_i8(
     torch::Tensor lr, torch::Tensor xn, torch::Tensor w_i8, torch::Tensor w_sc, torch::Tensor out);
+
+void v46_trellis_v3_dequant_bf16(
+    torch::Tensor p0, torch::Tensor w_sc, torch::Tensor g_lut_f32,
+    torch::Tensor out_bf16, int tier, int N, int K);
+
+void v46_hc_combine_norm_fp8(
+    torch::Tensor res_in, torch::Tensor res_out,
+    torch::Tensor blk, torch::Tensor shared, torch::Tensor gate, torch::Tensor inj,
+    torch::Tensor norm_w, torch::Tensor y_fp8, torch::Tensor y_sc, double eps);
+
+void v46_hc_silu_quant_fp8(
+    torch::Tensor di, torch::Tensor lr_fp8, torch::Tensor lr_sc, torch::Tensor inj_out, int R, int HC);
+
+void v46_w8a8_gemv_dp4a(
+    torch::Tensor x_i8, torch::Tensor x_sc, torch::Tensor w_i8, torch::Tensor w_sc, torch::Tensor y);
+
+void v46_quant_bf16_to_i8_sum32(
+    torch::Tensor x, torch::Tensor out_i8, torch::Tensor out_sc, torch::Tensor out_sum32);
+
+void v46_w4a8_gemv_dp4a(
+    torch::Tensor x_i8, torch::Tensor x_sc, torch::Tensor x_sum32,
+    torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor y);
+
+void v47_quant_bf16_to_i8_sum16(
+    torch::Tensor x, torch::Tensor out_i8, torch::Tensor out_sc, torch::Tensor out_sum16);
+
+void v47_w4a8_asym16_gemv_dp4a(
+    torch::Tensor x_i8, torch::Tensor x_sc, torch::Tensor x_sum16,
+    torch::Tensor w_q4, torch::Tensor w_sm, torch::Tensor y);
+
+void v46_qsa_build_group_union(
+    torch::Tensor block_ids,
+    torch::Tensor positions,
+    torch::Tensor block_table,
+    torch::Tensor token_to_req,
+    torch::Tensor out_slot4,
+    torch::Tensor out_lblk,
+    torch::Tensor out_mask,
+    torch::Tensor out_cnt,
+    int num_cache_blocks,
+    int compress_ratio,
+    int page_size,
+    int page_bits);
+
+void v47_lmhead_2stage_exact(
+    torch::Tensor x_bf16,
+    torch::Tensor x_i8,
+    torch::Tensor x_sc,
+    torch::Tensor x_sum,
+    torch::Tensor w_q2,
+    torch::Tensor w_q2_sc,
+    torch::Tensor w_i8,
+    torch::Tensor w_i8_sc,
+    torch::Tensor blk_val,
+    torch::Tensor blk_idx,
+    torch::Tensor top_ids,
+    torch::Tensor out_bf16,
+    int k_rescore,
+    double floor_margin);
 """
 
 
@@ -253,6 +324,8 @@ def assemble_cuda_source() -> str:
             TRELLIS_V2_OPS_SRC,
             TRELLIS_V3_SRC,
             DENSE_W8A16_SRC,
+            QSA_PREFILL_SRC,
+            LMHEAD_2STAGE_SRC,
         )
     )
 

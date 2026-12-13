@@ -420,6 +420,7 @@ class LexiconV4MoELayer:
         g_lut_f32: torch.Tensor | None = None,
         g_scale: float = 1.0,
         pager=None,
+        model_dir: str | Path | None = None,
     ):
         self.layer_index = layer_index
         self.H = hidden_size
@@ -498,6 +499,12 @@ class LexiconV4MoELayer:
         )
         # Pre-warm CUDA extension once on layer creation (safe outside CUDA graphs!)
         self.ext = get_blackwell_mma_ext()
+        self.model_dir = Path(model_dir) if model_dir is not None else None
+        # Opt-in SM120/SM121 dual-resident NVFP4 W4A4 prefill shadow ("Mullet Quantization")
+        self.nvfp4_prefill_min_t = int(os.environ.get("LEX4_NVFP4_PREFILL_MIN_T", "1024") or "1024")
+        from .nvfp4_prefill import maybe_build_nvfp4_shadow
+
+        self.nvfp4_shadow = maybe_build_nvfp4_shadow(self)
 
     @classmethod
     def from_file(
@@ -790,6 +797,7 @@ class LexiconV4MoELayer:
                 g_lut_f32=g_lut_f32,
                 g_scale=g_scale,
                 pager=layer_pager,
+                model_dir=model_dir,
             )
         finally:
             lf.close()
@@ -1080,6 +1088,17 @@ class LexiconV4MoELayer:
             else:
                 output.copy_(out_f32)
             return output
+
+        # Path B-NVFP4: Dual-resident SM120/SM121 400-TFLOPS NVFP4 W4A4 prefill shadow (T >= 1024)
+        if (
+            self.nvfp4_shadow is not None
+            and T >= self.nvfp4_prefill_min_t
+            and wave_accum_f32 is None
+            and not exact_no_miss
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+        ):
+            return self.nvfp4_shadow.forward(hidden_states, topk_ids, topk_weights, output)
 
         # Path B: T > 16 (Prefill) & SymVQ T >= 5 — Warp-Parallel Task Builder + 1-Pass FWHT FP8 + Direct PTX MMA!
         ws.ensure_capacity(T)

@@ -39,6 +39,12 @@ _W8_STATE: dict[str, Any] = {
     "fp8_sc_buf": None,
     "i8_act_buf": None,
     "i8_sc_buf": None,
+    "i8_sum32_buf": None,
+    "i8_sum16_buf": None,
+    "lm2_sum_buf": None,
+    "lm2_bval_buf": None,
+    "lm2_bidx_buf": None,
+    "lm2_top_buf": None,
     "retired_bufs": [],
 }
 
@@ -97,6 +103,92 @@ def _get_i8_act_bufs(m_pad: int, K: int, device: torch.device) -> tuple[torch.Te
     return abuf[:need].view(m_pad, K), sbuf[:m_pad]
 
 
+def _get_i8_sum32_buf(m_pad: int, K32: int, device: torch.device) -> torch.Tensor:
+    need = m_pad * K32
+    buf = _W8_STATE["i8_sum32_buf"]
+    if buf is None or buf.device != device or buf.numel() < need:
+        if buf is not None:
+            _W8_STATE["retired_bufs"].append(buf)
+        buf = torch.empty((need,), dtype=torch.int32, device=device)
+        _W8_STATE["i8_sum32_buf"] = buf
+    return buf[:need].view(m_pad, K32)
+
+
+def _get_i8_sum16_buf(m_pad: int, K16: int, device: torch.device) -> torch.Tensor:
+    need = m_pad * K16
+    buf = _W8_STATE["i8_sum16_buf"]
+    if buf is None or buf.device != device or buf.numel() < need:
+        if buf is not None:
+            _W8_STATE["retired_bufs"].append(buf)
+        buf = torch.empty((need,), dtype=torch.int32, device=device)
+        _W8_STATE["i8_sum16_buf"] = buf
+    return buf[:need].view(m_pad, K16)
+
+
+def _get_lmhead_2stage_bufs(
+    M: int, V: int, k_rescore: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    n_cands = ((V + 255) // 256) * 4
+    m_cap = max(16, M)
+    k_cap = max(256, k_rescore)
+    sbuf = _W8_STATE["lm2_sum_buf"]
+    if sbuf is None or sbuf.device != device or sbuf.numel() < m_cap:
+        if sbuf is not None:
+            _W8_STATE["retired_bufs"].append(sbuf)
+        sbuf = torch.empty((m_cap,), dtype=torch.int32, device=device)
+        _W8_STATE["lm2_sum_buf"] = sbuf
+    need_c = m_cap * n_cands
+    bv = _W8_STATE["lm2_bval_buf"]
+    bi = _W8_STATE["lm2_bidx_buf"]
+    if bv is None or bv.device != device or bv.numel() < need_c:
+        if bv is not None:
+            _W8_STATE["retired_bufs"].append(bv)
+            _W8_STATE["retired_bufs"].append(bi)
+        bv = torch.empty((need_c,), dtype=torch.float32, device=device)
+        bi = torch.empty((need_c,), dtype=torch.int32, device=device)
+        _W8_STATE["lm2_bval_buf"] = bv
+        _W8_STATE["lm2_bidx_buf"] = bi
+    need_t = m_cap * k_cap
+    tb = _W8_STATE["lm2_top_buf"]
+    if tb is None or tb.device != device or tb.numel() < need_t:
+        if tb is not None:
+            _W8_STATE["retired_bufs"].append(tb)
+        tb = torch.empty((need_t,), dtype=torch.int32, device=device)
+        _W8_STATE["lm2_top_buf"] = tb
+    return (
+        sbuf[:M],
+        bv[: M * n_cands].view(M, n_cands),
+        bi[: M * n_cands].view(M, n_cands),
+        tb[: M * k_rescore].view(M, k_rescore),
+    )
+
+
+def quantize_weight_2bit_screen(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack uniform 2-bit `{-3, -1, +1, +3}` screen weights `[V, K//4]` uint8 + `sc [V]` fp32.
+
+    Byte layout matches `v47_lmhead_2bit_screen_dp4a_kernel`: each 4-byte uint32 holds 16 weights
+    with 2-bit codes `q in {0,1,2,3}` interleaved across the 4 bytes so `(w32 >> 2g) & 0x03030303u`
+    aligns directly with `int4` INT8 activations for zero-shift `__dp4a`.
+    """
+    V, K = int(weight.shape[0]), int(weight.shape[1])
+    assert (K & 63) == 0, f"quantize_weight_2bit_screen requires K % 64 == 0, got {K}"
+    w_q2 = torch.empty((V, K // 4), dtype=torch.uint8, device=weight.device)
+    w_sc = torch.empty((V,), dtype=torch.float32, device=weight.device)
+    chunk_n = 16384
+    for n0 in range(0, V, chunk_n):
+        n1 = min(V, n0 + chunk_n)
+        cn = n1 - n0
+        wf = weight[n0:n1].detach().to(torch.float32)
+        rstd = wf.pow(2).mean(dim=1, keepdim=True).sqrt().clamp(min=1e-8)
+        sc = 0.503 * rstd
+        q2 = torch.clamp(torch.floor(wf / (2.0 * sc) + 2.0), 0.0, 3.0).to(torch.uint8)
+        q2v = q2.view(cn, K // 16, 4, 4)
+        packed = q2v[:, :, 0, :] | (q2v[:, :, 1, :] << 2) | (q2v[:, :, 2, :] << 4) | (q2v[:, :, 3, :] << 6)
+        w_q2[n0:n1] = packed.reshape(cn, K // 4)
+        w_sc[n0:n1] = sc.view(-1)
+    return w_q2.contiguous(), w_sc.contiguous()
+
+
 def quantize_weight_per_channel_i8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Symmetric per-row INT8 quantization `[N, K]` -> `(w_i8 [N, K], scale_f32 [N])`."""
     wf = weight.detach().to(torch.float32)
@@ -106,6 +198,76 @@ def quantize_weight_per_channel_i8(weight: torch.Tensor) -> tuple[torch.Tensor, 
     return q, scale.to(torch.float32).contiguous()
 
 
+def quantize_weight_g32_i4(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric group-32 INT4 quantization `[N, K]` -> `(w_q4 [N, K//2] uint8, w_sc [N, K//32] fp16)`.
+
+    Nibble layout matches `v46_w4a8_gemv_dp4a`: within every 8-element sub-group `c0..c7`,
+    bytes `0..3` store `(c0..c3 + 8)` in low nibbles and `(c4..c7 + 8)` in high nibbles.
+    """
+    N, K = int(weight.shape[0]), int(weight.shape[1])
+    assert (K & 31) == 0, f"quantize_weight_g32_i4 requires K % 32 == 0, got {K}"
+    # Chunk along N to avoid huge float32 peak memory on lm_head [248320, 2048]!
+    w_q4 = torch.empty((N, K // 2), dtype=torch.uint8, device=weight.device)
+    w_sc = torch.empty((N, K // 32), dtype=torch.float16, device=weight.device)
+    chunk_n = 16384
+    for n0 in range(0, N, chunk_n):
+        n1 = min(N, n0 + chunk_n)
+        wf = weight[n0:n1].detach().to(torch.float32).view(n1 - n0, K // 32, 32)
+        sc = (wf.abs().amax(dim=-1) / 7.0).clamp(min=1e-12)
+        sc_h = sc.to(torch.float16)
+        sc_f = sc_h.to(torch.float32).unsqueeze(-1)
+        q_s4 = torch.clamp(torch.round(wf / sc_f), -7.0, 7.0)
+        q_u4 = (q_s4 + 8.0).to(torch.uint8).view(n1 - n0, K // 8, 2, 4)
+        packed = (q_u4[:, :, 0, :] | (q_u4[:, :, 1, :] << 4)).reshape(n1 - n0, K // 2)
+        w_q4[n0:n1] = packed
+        w_sc[n0:n1] = sc_h
+    return w_q4.contiguous(), w_sc.contiguous()
+
+
+def quantize_weight_asym16_u4(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Asymmetric MSE-clipped group-16 UINT4 quantization `[N, K]` -> `(w_q4 [N, K//2], w_sm [N, K//16, 2])`.
+
+    Achieves `~23.4 dB` SNR on real Qwen4 projections (+4.8 dB over symmetric g32 INT4, +2.7 dB over
+    NVFP4) while keeping the exact same zero-shift `__dp4a` inner loop (`w_sm[..., 0]=scale, [..., 1]=min`).
+    """
+    N, K = int(weight.shape[0]), int(weight.shape[1])
+    assert (K & 31) == 0, f"quantize_weight_asym16_u4 requires K % 32 == 0, got {K}"
+    w_q4 = torch.empty((N, K // 2), dtype=torch.uint8, device=weight.device)
+    w_sm = torch.empty((N, K // 16, 2), dtype=torch.float16, device=weight.device)
+    chunk_n = 8192
+    for n0 in range(0, N, chunk_n):
+        n1 = min(N, n0 + chunk_n)
+        cn = n1 - n0
+        wf = weight[n0:n1].detach().to(torch.float32).view(cn, K // 16, 16)
+        lo = wf.amin(dim=-1, keepdim=True)
+        hi = wf.amax(dim=-1, keepdim=True)
+        mid = 0.5 * (lo + hi)
+        half = 0.5 * (hi - lo)
+        best_err = torch.full((cn, K // 16, 1), 1e30, dtype=torch.float32, device=weight.device)
+        best_lo = lo.clone()
+        best_hi = hi.clone()
+        for p in (1.0, 0.94, 0.88, 0.82, 0.76, 0.70):
+            c_lo = mid - p * half
+            c_hi = mid + p * half
+            sc = ((c_hi - c_lo) / 15.0).clamp(min=1e-12)
+            q = torch.clamp(torch.round((wf - c_lo) / sc), 0.0, 15.0)
+            err = (wf - (c_lo + q * sc)).pow(2).mean(dim=-1, keepdim=True)
+            better = err < best_err
+            best_err = torch.where(better, err, best_err)
+            best_lo = torch.where(better, c_lo, best_lo)
+            best_hi = torch.where(better, c_hi, best_hi)
+        sc_h = ((best_hi - best_lo) / 15.0).clamp(min=1e-12).to(torch.float16)
+        mn_h = best_lo.to(torch.float16)
+        sc_f = sc_h.to(torch.float32)
+        mn_f = mn_h.to(torch.float32)
+        q_u4 = torch.clamp(torch.round((wf - mn_f) / sc_f.clamp(min=1e-12)), 0.0, 15.0).to(torch.uint8)
+        q_u4 = q_u4.view(cn, K // 8, 2, 4)
+        w_q4[n0:n1] = (q_u4[:, :, 0, :] | (q_u4[:, :, 1, :] << 4)).reshape(cn, K // 2)
+        w_sm[n0:n1, :, 0] = sc_h.squeeze(-1)
+        w_sm[n0:n1, :, 1] = mn_h.squeeze(-1)
+    return w_q4.contiguous(), w_sm.contiguous()
+
+
 def quantize_weight_per_channel_fp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-row FP8 E4M3 quantization `[N, K]` -> `(w_fp8 [N, K], scale_f32 [N])`."""
     wf = weight.detach().to(torch.float32)
@@ -113,6 +275,22 @@ def quantize_weight_per_channel_fp8(weight: torch.Tensor) -> tuple[torch.Tensor,
     scale = (row_max / 448.0).clamp(min=1e-12)
     q = (wf / scale.unsqueeze(1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
     return q, scale.to(torch.float32).contiguous()
+
+
+def quantize_weight_nvfp4_swizzled(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize `[N, K]` BF16 weight into canonical 128x4-swizzled NVFP4 for `flashinfer.mm_fp4`."""
+    import flashinfer
+
+    w = weight.detach().to(torch.bfloat16).contiguous()
+    w_gs = ((448.0 * 6.0) / w.abs().amax().float().clamp_min(1e-8)).view(1)
+    wq, wsf = flashinfer.fp4_quantize(
+        w,
+        global_scale=w_gs,
+        sf_vec_size=16,
+        sf_use_ue8m0=False,
+        is_sf_swizzled_layout=True,
+    )
+    return wq.contiguous(), wsf.contiguous(), w_gs.contiguous()
 
 
 def w8a16_linear(
@@ -126,10 +304,24 @@ def w8a16_linear(
     w_bf16: torch.Tensor | None = None,
     w_pf_fp8: torch.Tensor | None = None,
     w_pf_sc_row: torch.Tensor | None = None,
+    w_pf_fp4: torch.Tensor | None = None,
+    w_pf_fp4_sf: torch.Tensor | None = None,
+    w_pf_fp4_gs: torch.Tensor | None = None,
+    fp4_pf_min_m: int = 1024,
+    w_q4: torch.Tensor | None = None,
+    w_q4_sc: torch.Tensor | None = None,
+    w_q2: torch.Tensor | None = None,
+    w_q2_sc: torch.Tensor | None = None,
+    lm2_max_m: int = 16,
+    lm2_k_rescore: int = 160,
+    lm2_margin: float = 4.0,
+    dp4a_min_m: int = 0,
     pad64_small_m: bool = True,
 ) -> torch.Tensor:
     """INT8 linear forward:
-      - M <= gemv_max_m: zero-alloc W8A16 CUDA GEMV (exact BF16 activations, 241-326 GB/s)
+      - M <= lm2_max_m with w_q2 armed: 2-stage exact LM-head (2-bit DP4A screen + exact W8A16 top-K)
+      - M <= gemv_max_m: W4A8 __dp4a GEMV (if w_q4 armed), W8A8 __dp4a GEMV (if dp4a_min_m > 0 and
+        M >= dp4a_min_m), or zero-alloc W8A16 CUDA GEMV (exact BF16 activations)
       - gemv_max_m < M <= int8_mm_max_m: 1-pass INT8 quant + torch._int_mm + fused BF16 epilogue (C2/C4/C8!)
       - M > int8_mm_max_m: 200-TFLOPS FP8 _scaled_mm (if w_pf_fp8 kept), exact BF16 (if w_bf16 kept),
         or chunked INT8 dequant + cuBLAS BF16.
@@ -146,9 +338,42 @@ def w8a16_linear(
         x2 = x2.to(torch.bfloat16)
 
     ext = _get_ext()
+    if (
+        w_q2 is not None
+        and w_q2_sc is not None
+        and M <= lm2_max_m
+        and M <= 16
+        and (K & 63) == 0
+        and K <= 4096
+        and bias is None
+    ):
+        out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
+        x_i8, x_sc = _get_i8_act_bufs(M, K, x2.device)
+        x_sum, blk_val, blk_idx, top_ids = _get_lmhead_2stage_bufs(M, N, lm2_k_rescore, x2.device)
+        ext.v47_lmhead_2stage_exact(
+            x2, x_i8, x_sc, x_sum, w_q2, w_q2_sc, w_i8, w_sc,
+            blk_val, blk_idx, top_ids, out, lm2_k_rescore, float(lm2_margin),
+        )
+        return out.view(*orig_shape[:-1], N)
+
     if M <= gemv_max_m and (K & 15) == 0:
         out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
-        ext.v44_w8a16_gemv_coop(x2, w_i8, w_sc, out)
+        if w_q4 is not None and w_q4_sc is not None and (K & 31) == 0:
+            x_i8, x_sc = _get_i8_act_bufs(M, K, x2.device)
+            if w_q4_sc.ndim == 3:
+                x_sum16 = _get_i8_sum16_buf(M, K >> 4, x2.device)
+                ext.v47_quant_bf16_to_i8_sum16(x2, x_i8, x_sc, x_sum16)
+                ext.v47_w4a8_asym16_gemv_dp4a(x_i8, x_sc, x_sum16, w_q4, w_q4_sc, out)
+            else:
+                x_sum32 = _get_i8_sum32_buf(M, K >> 5, x2.device)
+                ext.v46_quant_bf16_to_i8_sum32(x2, x_i8, x_sc, x_sum32)
+                ext.v46_w4a8_gemv_dp4a(x_i8, x_sc, x_sum32, w_q4, w_q4_sc, out)
+        elif dp4a_min_m > 0 and M >= dp4a_min_m:
+            x_i8, x_sc = _get_i8_act_bufs(M, K, x2.device)
+            ext.v44_quant_bf16_to_i8_row(x2, x_i8, x_sc)
+            ext.v46_w8a8_gemv_dp4a(x_i8, x_sc, w_i8, w_sc, out)
+        else:
+            ext.v44_w8a16_gemv_coop(x2, w_i8, w_sc, out)
         if bias is not None:
             out.add_(bias)
         return out.view(*orig_shape[:-1], N)
@@ -164,13 +389,28 @@ def w8a16_linear(
             out.add_(bias)
         return out.view(*orig_shape[:-1], N)
 
+    if w_pf_fp4 is not None and w_pf_fp4_sf is not None and w_pf_fp4_gs is not None and M >= fp4_pf_min_m and (M & 15) == 0:
+        import flashinfer
+
+        a_gs = ((448.0 * 6.0) / x2.abs().amax().float().clamp_min(1e-8)).view(1)
+        aq, asf = flashinfer.fp4_quantize(
+            x2, global_scale=a_gs, sf_vec_size=16, sf_use_ue8m0=False, is_sf_swizzled_layout=True
+        )
+        alpha = (1.0 / (a_gs * w_pf_fp4_gs)).view(1)
+        out = flashinfer.mm_fp4(
+            aq, w_pf_fp4.t(), asf, w_pf_fp4_sf.t(), alpha, torch.bfloat16, backend="b12x"
+        )
+        if bias is not None:
+            out = out + bias
+        return out.view(*orig_shape[:-1], N)
+
     if w_pf_fp8 is not None and w_pf_sc_row is not None:
         m_pad = 64 if (pad64_small_m and M < 64) else ((M + 15) & ~15)
         x_fp8, x_sc = _get_fp8_act_bufs(m_pad, K, x2.device)
         ext.v44_quant_bf16_to_fp8_row(x2, x_fp8, x_sc)
         out = torch._scaled_mm(x_fp8, w_pf_fp8.t(), scale_a=x_sc, scale_b=w_pf_sc_row, out_dtype=torch.bfloat16)
-        if m_pad != M:
-            out = out[:M]
+        if m_pad != M or out.shape[1] != N:
+            out = out[:M, :N]
         if bias is not None:
             out = out + bias
         return out.view(*orig_shape[:-1], N)
@@ -306,7 +546,16 @@ def _should_quantize_draft_linear(name: str) -> bool:
     ) or name == "fc"
 
 
-def _make_method_classes(gemv_max_m: int, fp8_gemv_max_m: int, int8_mm_max_m: int, pad64_small_m: bool = True):
+def _make_method_classes(
+    gemv_max_m: int,
+    fp8_gemv_max_m: int,
+    int8_mm_max_m: int,
+    pad64_small_m: bool = True,
+    dp4a_min_m: int = 0,
+    lm2_max_m: int = 16,
+    lm2_k_rescore: int = 160,
+    lm2_margin: float = 4.0,
+):
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
@@ -322,6 +571,12 @@ def _make_method_classes(gemv_max_m: int, fp8_gemv_max_m: int, int8_mm_max_m: in
                 w_bf16=getattr(layer, "lex4_w_bf16", None),
                 w_pf_fp8=getattr(layer, "lex4_w_pf_fp8", None),
                 w_pf_sc_row=getattr(layer, "lex4_w_pf_sc_row", None),
+                w_pf_fp4=getattr(layer, "lex4_w_pf_fp4", None),
+                w_pf_fp4_sf=getattr(layer, "lex4_w_pf_fp4_sf", None),
+                w_pf_fp4_gs=getattr(layer, "lex4_w_pf_fp4_gs", None),
+                w_q4=getattr(layer, "lex4_w_q4", None),
+                w_q4_sc=getattr(layer, "lex4_w_q4_sc", None),
+                dp4a_min_m=dp4a_min_m,
                 pad64_small_m=pad64_small_m,
             )
 
@@ -344,8 +599,16 @@ def _make_method_classes(gemv_max_m: int, fp8_gemv_max_m: int, int8_mm_max_m: in
                 layer.lex4_w_i8,
                 layer.lex4_w_sc,
                 bias=bias,
-                gemv_max_m=max(gemv_max_m, 12),
+                gemv_max_m=min(max(gemv_max_m, 12), 12),
                 int8_mm_max_m=max(int8_mm_max_m, 64),
+                w_q4=getattr(layer, "lex4_w_q4", None),
+                w_q4_sc=getattr(layer, "lex4_w_q4_sc", None),
+                w_q2=getattr(layer, "lex4_w_q2", None),
+                w_q2_sc=getattr(layer, "lex4_w_q2_sc", None),
+                lm2_max_m=lm2_max_m,
+                lm2_k_rescore=lm2_k_rescore,
+                lm2_margin=lm2_margin,
+                dp4a_min_m=dp4a_min_m,
                 pad64_small_m=False,
             )
 
@@ -370,6 +633,10 @@ def _convert_module_to_i8(
     *,
     keep_bf16: bool = False,
     keep_fp8_prefill: bool = False,
+    keep_fp4_prefill: bool = False,
+    add_q4_decode: bool = False,
+    q4_mode: str = "asym16",
+    add_q2_screen: bool = False,
 ) -> tuple[int, int]:
     w = getattr(mod, "weight", None)
     if w is None or not w.is_cuda or w.dtype != torch.bfloat16 or w.ndim != 2:
@@ -382,10 +649,36 @@ def _convert_module_to_i8(
     new_bytes = w_i8.numel() + w_sc.numel() * 4
     mod.register_buffer("lex4_w_i8", w_i8)
     mod.register_buffer("lex4_w_sc", w_sc)
-    if keep_fp8_prefill and (N & 15) == 0:
+    if add_q2_screen and (K & 63) == 0 and K <= 4096:
+        w_q2, w_q2_sc = quantize_weight_2bit_screen(w)
+        mod.register_buffer("lex4_w_q2", w_q2)
+        mod.register_buffer("lex4_w_q2_sc", w_q2_sc)
+        new_bytes += w_q2.numel() + w_q2_sc.numel() * 4
+    if add_q4_decode and (K & 31) == 0:
+        if q4_mode == "sym32":
+            w_q4, w_q4_sc = quantize_weight_g32_i4(w)
+        else:
+            w_q4, w_q4_sc = quantize_weight_asym16_u4(w)
+        mod.register_buffer("lex4_w_q4", w_q4)
+        mod.register_buffer("lex4_w_q4_sc", w_q4_sc)
+        new_bytes += w_q4.numel() + w_q4_sc.numel() * 2
+    if keep_fp4_prefill and (N & 127) == 0 and (K & 127) == 0:
+        wq, wsf, wgs = quantize_weight_nvfp4_swizzled(w)
+        mod.register_buffer("lex4_w_pf_fp4", wq)
+        mod.register_buffer("lex4_w_pf_fp4_sf", wsf)
+        mod.register_buffer("lex4_w_pf_fp4_gs", wgs)
+        new_bytes += wq.numel() + wsf.numel() + wgs.numel() * 4
+    if keep_fp8_prefill:
         w_fp8, w_fsc = quantize_weight_per_channel_fp8(w)
+        n_pad = (N + 15) & ~15
+        if n_pad != N:
+            w_fp8_pad = torch.zeros((n_pad, K), dtype=torch.float8_e4m3fn, device=w.device)
+            w_fp8_pad[:N] = w_fp8
+            w_fsc_pad = torch.ones((n_pad,), dtype=torch.float32, device=w.device)
+            w_fsc_pad[:N] = w_fsc
+            w_fp8, w_fsc = w_fp8_pad, w_fsc_pad
         mod.register_buffer("lex4_w_pf_fp8", w_fp8)
-        mod.register_buffer("lex4_w_pf_sc_row", w_fsc.view(1, N))
+        mod.register_buffer("lex4_w_pf_sc_row", w_fsc.view(1, n_pad))
         new_bytes += w_fp8.numel() + w_fsc.numel() * 4
     elif keep_bf16:
         mod.register_buffer("lex4_w_bf16", w.detach())
@@ -448,16 +741,47 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
     enable_fp8_lmhead = env_get("LEX4_FP8_LMHEAD", "LEXICON_FP8_LMHEAD", "0") == "1"
     enable_fp8_draft = env_get("LEX4_FP8_DRAFT", "LEXICON_FP8_DRAFT", "1" if enable_fp8_dense else "0") == "1"
     keep_bf16_prefill = env_get("LEX4_PREFILL_DENSE_BF16", "LEXICON_PREFILL_DENSE_BF16", "0") == "1"
-    keep_bf16_hc_prefill = env_get("LEX4_PREFILL_HC_BF16", "LEXICON_PREFILL_HC_BF16", "0") == "1"
+    hc_fp8_prefill = env_get("LEX4_HC_FP8_PREFILL", "LEXICON_HC_FP8_PREFILL", "0") == "1"
+    keep_bf16_hc_prefill = (
+        False if hc_fp8_prefill else env_get("LEX4_PREFILL_HC_BF16", "LEXICON_PREFILL_HC_BF16", "0") == "1"
+    )
     keep_fp8_prefill = env_get("LEX4_PREFILL_DENSE_FP8", "LEXICON_PREFILL_DENSE_FP8", "0") == "1"
-    keep_fp8_hc_prefill = env_get("LEX4_PREFILL_HC_FP8", "LEXICON_PREFILL_HC_FP8", "0") == "1"
+    keep_fp8_hc_prefill = (
+        True if hc_fp8_prefill else env_get("LEX4_PREFILL_HC_FP8", "LEXICON_PREFILL_HC_FP8", "0") == "1"
+    )
     gemv_max_m = int(env_get("LEX4_W8A16_GEMV_MAX_M", "LEXICON_W8A16_GEMV_MAX_M", "8"))
     int8_mm_max_m = int(env_get("LEX4_INT8_MM_MAX_M", "LEXICON_INT8_MM_MAX_M", "64"))
     fp8_gemv_max_m = int(env_get("LEX4_FP8_GEMV_MAX_M", "LEXICON_FP8_GEMV_MAX_M", "8"))
     pad64_small_m = env_get("LEX4_FP8_PAD64", "LEXICON_FP8_PAD64", "1") != "0"
+    dp4a_min_m = int(
+        env_get(
+            "LEX4_W8A8_DP4A_MIN_M",
+            "LEXICON_W8A8_DP4A_MIN_M",
+            "2" if env_get("LEX4_W8A8_DP4A_GEMV", "LEXICON_W8A8_DP4A_GEMV", "0") == "1" else "0",
+        )
+    )
+    w4a8_lmhead = env_get("LEX4_W4A8_LMHEAD", "LEXICON_W4A8_LMHEAD", "0") == "1"
+    w4a8_dense_mode = (env_get("LEX4_W4A8_DENSE", "LEXICON_W4A8_DENSE", "0") or "0").strip().lower()
+    w4a8_dense = w4a8_dense_mode not in ("0", "false", "off", "none", "")
+    w4a8_hc = env_get("LEX4_W4A8_HC", "LEXICON_W4A8_HC", "0") == "1"
+    w4a8_draft = env_get("LEX4_W4A8_DRAFT", "LEXICON_W4A8_DRAFT", "0") == "1"
+    w4a8_qmode = (env_get("LEX4_W4A8_MODE", "LEXICON_W4A8_MODE", "asym16") or "asym16").strip().lower()
+    lmhead_2stage = env_get("LEX4_LMHEAD_2STAGE", "LEXICON_LMHEAD_2STAGE", "0") == "1"
+    lm2_max_m = int(env_get("LEX4_LMHEAD_2STAGE_MAX_M", "LEXICON_LMHEAD_2STAGE_MAX_M", "16"))
+    lm2_k_rescore = int(env_get("LEX4_LMHEAD_2STAGE_K", "LEXICON_LMHEAD_2STAGE_K", "160"))
+    lm2_margin = float(env_get("LEX4_LMHEAD_2STAGE_MARGIN", "LEXICON_LMHEAD_2STAGE_MARGIN", "4.0"))
+    qkv_nvfp4_mode = (env_get("LEX4_PREFILL_QKV_NVFP4", "LEXICON_PREFILL_QKV_NVFP4", "0") or "0").strip().lower()
+    qkv_nvfp4_prefill = qkv_nvfp4_mode not in ("0", "false", "off", "none", "")
 
     i8_method, fp8_method, i8_head_method, fp8_head_method = _make_method_classes(
-        gemv_max_m, fp8_gemv_max_m, int8_mm_max_m, pad64_small_m=pad64_small_m
+        gemv_max_m,
+        fp8_gemv_max_m,
+        int8_mm_max_m,
+        pad64_small_m=pad64_small_m,
+        dp4a_min_m=dp4a_min_m,
+        lm2_max_m=lm2_max_m,
+        lm2_k_rescore=lm2_k_rescore,
+        lm2_margin=lm2_margin,
     )
 
     if enable_hc:
@@ -504,7 +828,13 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
                 old_b += ob
                 new_b += nb
         elif kind == "i8_head":
-            ob, nb = _convert_module_to_i8(mod, i8_head_method)
+            ob, nb = _convert_module_to_i8(
+                mod,
+                i8_head_method,
+                add_q4_decode=w4a8_lmhead,
+                q4_mode=w4a8_qmode,
+                add_q2_screen=lmhead_2stage,
+            )
             if ob > 0:
                 n_i8 += 1
                 old_b += ob
@@ -512,11 +842,36 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
         else:
             is_core = any(tag in name for tag in _CORE_DENSE_TAGS)
             is_hc = "hyper_connection" in name
+            is_gdn_qkv = "linear_attn.in_proj_qkvz" in name
+            is_qsa_qkv = "self_attn.qkv_proj" in name
+            use_qkv_fp4 = False
+            if qkv_nvfp4_prefill and (is_gdn_qkv or is_qsa_qkv):
+                if qkv_nvfp4_mode in ("1", "true", "all"):
+                    use_qkv_fp4 = True
+                elif qkv_nvfp4_mode == "gdn":
+                    use_qkv_fp4 = is_gdn_qkv
+                elif qkv_nvfp4_mode.startswith("gdn"):
+                    try:
+                        min_l = int(qkv_nvfp4_mode[3:])
+                    except ValueError:
+                        min_l = 4
+                    parts = name.split(".")
+                    l_idx = int(parts[parts.index("layers") + 1]) if "layers" in parts else 0
+                    use_qkv_fp4 = is_gdn_qkv and l_idx >= min_l
+            use_q4_dense = False
+            if w4a8_dense and is_core:
+                if w4a8_dense_mode in ("1", "true", "all"):
+                    use_q4_dense = True
+                elif w4a8_dense_mode == "gdn":
+                    use_q4_dense = ("linear_attn." in name) or ("shared_expert." in name)
             ob, nb = _convert_module_to_i8(
                 mod,
                 i8_method,
                 keep_bf16=((keep_bf16_prefill and is_core) or (keep_bf16_hc_prefill and is_hc)),
                 keep_fp8_prefill=((keep_fp8_prefill and is_core) or (keep_fp8_hc_prefill and is_hc)),
+                keep_fp4_prefill=use_qkv_fp4,
+                add_q4_decode=(use_q4_dense or (w4a8_hc and is_hc)),
+                q4_mode=w4a8_qmode,
             )
             if ob > 0:
                 n_i8 += 1
@@ -529,10 +884,16 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
                 continue
             if not _should_quantize_draft_linear(name):
                 continue
-            if enable_fp8_draft:
+            if enable_fp8_draft and not w4a8_draft:
                 ob, nb = _convert_module_to_fp8(mod, fp8_method)
             else:
-                ob, nb = _convert_module_to_i8(mod, i8_method, keep_fp8_prefill=keep_fp8_prefill)
+                ob, nb = _convert_module_to_i8(
+                    mod,
+                    i8_method,
+                    keep_fp8_prefill=keep_fp8_prefill,
+                    add_q4_decode=w4a8_draft,
+                    q4_mode=w4a8_qmode,
+                )
             if ob > 0:
                 n_draft += 1
                 old_b += ob
@@ -540,17 +901,52 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
 
     # Pre-allocate fixed-address FP8/INT8 activation scratch BEFORE CUDA graph capture!
     # K=12288 covers draft_model.model.fc (K=10240) as well as all target dense/HC projections.
+    pf_cap = max(8192, int(env_get("LEX4_PREFILL_CHUNK", "LEXICON_V4_PREFILL_CHUNK", "16384") or "16384"))
     if first_dev is not None and (
         enable_fp8_dense or enable_fp8_draft or enable_fp8_lmhead or keep_fp8_prefill or keep_fp8_hc_prefill
     ):
-        _get_fp8_act_bufs(8192, 12288, first_dev)
-    if first_dev is not None and (int8_mm_max_m > gemv_max_m or (enable_lmhead and not enable_fp8_lmhead)):
+        _get_fp8_act_bufs(pf_cap, 12288, first_dev)
+    if first_dev is not None and (
+        int8_mm_max_m > gemv_max_m
+        or dp4a_min_m > 0
+        or w4a8_lmhead
+        or w4a8_dense
+        or w4a8_hc
+        or w4a8_draft
+        or lmhead_2stage
+        or (enable_lmhead and not enable_fp8_lmhead)
+    ):
         _get_i8_act_bufs(max(64, (int8_mm_max_m + 7) & ~7), 12288, first_dev)
+    if first_dev is not None and (w4a8_lmhead or w4a8_dense or w4a8_hc or w4a8_draft):
+        _get_i8_sum32_buf(max(64, (int8_mm_max_m + 7) & ~7), 12288 // 32, first_dev)
+        _get_i8_sum16_buf(max(64, (int8_mm_max_m + 7) & ~7), 12288 // 16, first_dev)
+    if first_dev is not None and lmhead_2stage and lm_head_ref is not None and hasattr(lm_head_ref, "lex4_w_i8"):
+        _get_lmhead_2stage_bufs(16, int(lm_head_ref.lex4_w_i8.shape[0]), lm2_k_rescore, first_dev)
     if first_dev is not None and (n_i8 > 0 or n_draft > 0):
         _get_dequant_buf(16384 * 2048, first_dev)
 
     _get_ext()
-    if first_dev is not None and env_get("LEX4_SM121_HC_FUSED", "LEXICON_SM121_HC_FUSED", "0") == "1":
+    if first_dev is not None and hc_fp8_prefill:
+        try:
+            from .hc_fast import warmup_hc_fp8_triton
+
+            warmup_hc_fp8_triton(first_dev)
+            print("[lexicon_v4] pre-warmed hc_up_gate_mix_fp8 Triton kernel", flush=True)
+        except Exception as _exc:
+            print(f"[lexicon_v4] hc_up_gate_mix_fp8 warmup skipped: {_exc}", flush=True)
+    if first_dev is not None and env_get("LEX4_QSA_GROUPED_PREFILL", "LEXICON_QSA_GROUPED_PREFILL", "0") == "1":
+        try:
+            from .qsa_grouped import warmup_qsa_grouped_triton
+
+            warmup_qsa_grouped_triton(first_dev)
+            print("[lexicon_v4] pre-warmed qsa_grouped_fp8_prefill Triton kernel", flush=True)
+        except Exception as _exc:
+            print(f"[lexicon_v4] qsa_grouped_fp8_prefill warmup skipped: {_exc}", flush=True)
+    if (
+        first_dev is not None
+        and not hc_fp8_prefill
+        and env_get("LEX4_SM121_HC_FUSED", "LEXICON_SM121_HC_FUSED", "0") == "1"
+    ):
         try:
             from vllm.models.qwen4_exp.nvidia.ops import hc as _hc_ops
 
@@ -579,7 +975,10 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
     print(
         f"[lexicon_v4] online 8-bit dense armed: {n_fp8} FP8 + {n_i8} INT8 target + {n_draft} draft "
         f"({old_b / 1e9:.2f} GB -> {new_b / 1e9:.2f} GB, saved {saved_gb:.2f} GB, "
-        f"i8_gemv<={gemv_max_m}, i8_mm<={int8_mm_max_m}, fp8_gemv<={fp8_gemv_max_m}, "
+        f"i8_gemv<={gemv_max_m}, dp4a>={dp4a_min_m}, "
+        f"w4a8=[head:{int(w4a8_lmhead)},dense:{int(w4a8_dense)},hc:{int(w4a8_hc)},draft:{int(w4a8_draft)},mode:{w4a8_qmode}], "
+        f"lm2stage={int(lmhead_2stage)}(k={lm2_k_rescore},m<={lm2_max_m}), "
+        f"i8_mm<={int8_mm_max_m}, fp8_gemv<={fp8_gemv_max_m}, "
         f"bf16_pf={int(keep_bf16_prefill)}, fp8_pf={int(keep_fp8_prefill)}, fp8_hc_pf={int(keep_fp8_hc_prefill)})",
         flush=True,
     )
