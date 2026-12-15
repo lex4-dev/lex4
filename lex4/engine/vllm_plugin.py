@@ -135,12 +135,16 @@ def _install_live_mode_hooks(pager) -> None:
                 pg.maybe_write_stats_file(force=True)
         return res
 
+    _prof_steps = int(env_get("LEX4_CUDA_PROF_STEPS", "LEXICON_CUDA_PROF_STEPS", "0") or "0")
+    _prof_st: dict[str, Any] = {"seen": 0, "prof": None, "t0": 0.0, "done": False}
+
     def _v4_execute_model(self_mr, scheduler_output, *args, **kwargs):
         pg = _STATE.get("pager")
         if pg is None:
             return _orig_exec(self_mr, scheduler_output, *args, **kwargs)
         dummy_run = bool(kwargs.get("dummy_run", args[1] if len(args) >= 2 else False))
-        if dummy_run or getattr(scheduler_output, "total_num_scheduled_tokens", 0) == 0:
+        tot_tok = getattr(scheduler_output, "total_num_scheduled_tokens", 0)
+        if dummy_run or tot_tok == 0:
             # Keep dummy/warmup runs off NVMe so startup never triggers bogus background reads!
             pg.set_step_mode("fast", record_step=False)
             return _orig_exec(self_mr, scheduler_output, *args, **kwargs)
@@ -156,9 +160,34 @@ def _install_live_mode_hooks(pager) -> None:
         ]
         step_m = combine_lexicon_modes(active_modes, default=pg.default_mode)
         pg.set_step_mode(step_m, record_step=True)
+        if _prof_steps > 0 and not _prof_st["done"] and tot_tok <= 8:
+            _prof_st["seen"] += 1
+            if _prof_st["seen"] == 15:
+                torch.cuda.synchronize()
+                _prof_st["t0"] = time.perf_counter()
+                p = torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA],
+                )
+                p.__enter__()
+                _prof_st["prof"] = p
         try:
             return _orig_exec(self_mr, scheduler_output, *args, **kwargs)
         finally:
+            if _prof_st["prof"] is not None and _prof_st["seen"] >= 15 + _prof_steps - 1:
+                torch.cuda.synchronize()
+                dt_ms = (time.perf_counter() - _prof_st["t0"]) * 1000.0
+                p = _prof_st["prof"]
+                _prof_st["prof"] = None
+                _prof_st["done"] = True
+                p.__exit__(None, None, None)
+                print(
+                    f"\n=== [lex4_cuda_prof] {_prof_steps} decode steps: wall={dt_ms:.2f} ms ({dt_ms/_prof_steps:.2f} ms/step) ===",
+                    flush=True,
+                )
+                print(
+                    p.key_averages().table(sort_by="self_cuda_time_total", row_limit=45),
+                    flush=True,
+                )
             if pg.step_mode == "exact":
                 pg.set_step_mode("balanced", record_step=False)
 
@@ -1492,9 +1521,11 @@ def register():
         patched.append(cfg_cls.__name__)
 
     from .engram_pager import install_engram_disk_hook
+    from .mxfp8_gemv import install_mxfp8_decode_gemv_hooks
     from .ple_quant import install_ple_quant_hook
 
     install_engram_disk_hook()
+    install_mxfp8_decode_gemv_hooks()
     install_ple_quant_hook()
     if patched:
         print(f"[lexicon_v4] universal plugin registered on {patched} (auto-detects lex4-manifest.json)", flush=True)

@@ -18,13 +18,14 @@ import os
 
 from .dense_w8a16 import DENSE_W8A16_SRC
 from .lmhead_2stage import LMHEAD_2STAGE_SRC
+from .mxfp8_gemv import MXFP8_GEMV_SRC
 from .ptx_primitives import PTX_PRIMITIVES_SRC
 from .qsa_prefill import QSA_PREFILL_SRC
 from .symvq_legacy import SYMVQ_LEGACY_SRC
 from .trellis_v2_ops import TRELLIS_V2_OPS_SRC
 from .trellis_v3 import TRELLIS_V3_SRC
 
-KERNEL_ABI_VERSION = "mma_v21"
+KERNEL_ABI_VERSION = "mma_v23"
 
 EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v4_mma_forward",
@@ -66,6 +67,13 @@ EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v47_w4a8_asym16_gemv_dp4a",
     "v46_qsa_build_group_union",
     "v47_lmhead_2stage_exact",
+    "v48_mxfp8_w8a16_gemv_coop",
+    "v48_mxfp8_w8a8_gemv_coop",
+    "v48_mxfp8_bmm_w8a16_gemv_coop",
+    "v48_mxfp8_dequant_bf16",
+    "v48_w4a8_bmm_gemv_dp4a",
+    "v48_w4_g32_dequant_bf16",
+    "v48_w4_asym16_dequant_bf16",
 )
 
 CPP_DECLARATIONS = """
@@ -312,6 +320,27 @@ void v47_lmhead_2stage_exact(
     torch::Tensor out_bf16,
     int k_rescore,
     double floor_margin);
+
+void v48_mxfp8_w8a16_gemv_coop(
+    torch::Tensor x_bf16, torch::Tensor w_fp8, torch::Tensor w_sc_u8, torch::Tensor y_bf16);
+
+void v48_mxfp8_w8a8_gemv_coop(
+    torch::Tensor x_fp8, torch::Tensor x_sc_u8,
+    torch::Tensor w_fp8, torch::Tensor w_sc_u8,
+    torch::Tensor y_bf16, bool x_sc_swizzled);
+
+void v48_mxfp8_bmm_w8a16_gemv_coop(
+    torch::Tensor x_bf16, torch::Tensor w_fp8, torch::Tensor w_sc_u8, torch::Tensor y_bf16);
+
+void v48_mxfp8_dequant_bf16(torch::Tensor w_fp8, torch::Tensor w_sc_u8, torch::Tensor out_bf16);
+
+void v48_w4a8_bmm_gemv_dp4a(
+    torch::Tensor x_i8, torch::Tensor x_sc, torch::Tensor x_sum32,
+    torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor y_bf16);
+
+void v48_w4_g32_dequant_bf16(torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor out_bf16);
+
+void v48_w4_asym16_dequant_bf16(torch::Tensor w_q4, torch::Tensor w_sm, torch::Tensor out_bf16);
 """
 
 
@@ -324,6 +353,7 @@ def assemble_cuda_source() -> str:
             TRELLIS_V2_OPS_SRC,
             TRELLIS_V3_SRC,
             DENSE_W8A16_SRC,
+            MXFP8_GEMV_SRC,
             QSA_PREFILL_SRC,
             LMHEAD_2STAGE_SRC,
         )
