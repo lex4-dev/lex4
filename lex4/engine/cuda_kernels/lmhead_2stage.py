@@ -339,8 +339,8 @@ v47_lmhead_rescore_w8a16_kernel(
     const int lane = tid & 31;
     const int k_idx = blockIdx.x * 4 + warp;
 
-    // Cache x_bf16[m, 0..K-1] in SMEM (4 KB for K=2048, <= 8 KB for K=4096)
-    __shared__ __nv_bfloat16 smem_x[4096];
+    // Cache x_bf16[m, 0..K-1] in SMEM (4 KB for K=2048, 10 KB for K=5120, <= 16 KB for K=8192)
+    __shared__ __nv_bfloat16 smem_x[8192];
     const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K;
     const int K8 = K >> 3;
     const uint4* x_u4 = reinterpret_cast<const uint4*>(x_row);
@@ -399,7 +399,7 @@ void v47_lmhead_2stage_exact(
     int V = static_cast<int>(w_i8.size(0));
     if (M <= 0 || V <= 0) return;
     TORCH_CHECK(M <= 16, "v47_lmhead_2stage_exact supports M <= 16, got ", M);
-    TORCH_CHECK(K % 64 == 0 && K <= 4096, "v47_lmhead_2stage_exact requires K % 64 == 0 and K <= 4096, got ", K);
+    TORCH_CHECK(K % 64 == 0 && K <= 8192, "v47_lmhead_2stage_exact requires K % 64 == 0 and K <= 8192, got ", K);
     const int n_blks  = (V + 255) / 256;
     const int n_cands = n_blks * 4;
     const int stride_cand = static_cast<int>(blk_val.stride(0));

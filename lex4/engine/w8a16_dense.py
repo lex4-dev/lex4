@@ -344,7 +344,7 @@ def w8a16_linear(
         and M <= lm2_max_m
         and M <= 16
         and (K & 63) == 0
-        and K <= 4096
+        and K <= 8192
         and bias is None
     ):
         out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
@@ -649,7 +649,7 @@ def _convert_module_to_i8(
     new_bytes = w_i8.numel() + w_sc.numel() * 4
     mod.register_buffer("lex4_w_i8", w_i8)
     mod.register_buffer("lex4_w_sc", w_sc)
-    if add_q2_screen and (K & 63) == 0 and K <= 4096:
+    if add_q2_screen and (K & 63) == 0 and K <= 8192:
         w_q2, w_q2_sc = quantize_weight_2bit_screen(w)
         mod.register_buffer("lex4_w_q2", w_q2)
         mod.register_buffer("lex4_w_q2_sc", w_q2_sc)

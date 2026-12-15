@@ -184,7 +184,7 @@ void v43_fused_route_resident(
     torch::Tensor logits, torch::Tensor bias, torch::Tensor resident_mask,
     torch::Tensor topk_ids, torch::Tensor topk_w,
     torch::Tensor flags, torch::Tensor mass,
-    int top_k, bool is_sigmoid, bool renormalize, double scale, double miss_thr);
+    int top_k, int score_mode, bool renormalize, double scale, double miss_thr);
 
 void v43_sm_copy_batch_u4(
     torch::Tensor src_ptrs, torch::Tensor dst_ptrs, torch::Tensor n_u4s, int n_items);

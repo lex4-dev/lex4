@@ -238,28 +238,33 @@ def _pread_boot_expert(
     pin_buf: torch.Tensor,
     pin_mv: memoryview,
     has_fadv: bool,
+    epadded: int = 0,
 ) -> None:
     """Thread-safe zero-copy O_DIRECT pread directly into 4096B-aligned pinned buffer (fallback safe)."""
+    read_len = epadded if epadded >= elen else elen
     if (
         fd_dir >= 0
         and _RT_PREAD is not None
         and (eoff & 4095) == 0
-        and (elen & 4095) == 0
+        and (read_len & 4095) == 0
+        and int(pin_buf.numel()) >= read_len
     ):
         ptr = int(pin_buf.data_ptr())
         if (ptr & 4095) == 0:
             got = 0
-            while got < elen:
-                n = _RT_PREAD(fd_dir, ptr + got, elen - got, eoff + got)
+            while got < read_len:
+                n = _RT_PREAD(fd_dir, ptr + got, read_len - got, eoff + got)
                 if n < 0:
                     err = ctypes.get_errno()
                     if err == errno.EINTR:
                         continue
                     break
                 if n == 0:
-                    raise EOFError(f"Truncated O_DIRECT boot pread off={eoff}: {got}/{elen}")
+                    if got >= elen:
+                        break
+                    raise EOFError(f"Truncated O_DIRECT boot pread off={eoff}: {got}/{read_len}")
                 got += int(n)
-            if got == elen:
+            if got >= elen:
                 return
     got = 0
     while got < elen:
@@ -592,7 +597,7 @@ class LexiconV4MoELayer:
                 )
                 rtaq_pins = load_rtaq_pin_experts(model_dir or Path(path).parent, int(hdr.layer_index), E)
                 pinned, n_cache_fc1, n_cache_fc2, preload = compute_layer_cache_plan(
-                    et1, et2, elens, prio, keep_fraction=keep_fraction, force_pin_experts=rtaq_pins
+                    et1, et2, elens, prio, keep_fraction=keep_fraction, force_pin_experts=rtaq_pins, n_tiers=n_tiers
                 )
                 half_life = float(os.environ.get("LEXICON_V4_SCORE_HALF_LIFE", "512"))
                 allocator = V4TierSlotAllocator(
@@ -640,7 +645,10 @@ class LexiconV4MoELayer:
             # Zero-swap double-buffered QD=4 O_DIRECT pinned streaming directly from NVMe into GPU pools!
             # Peak temp host RAM is ~96 MiB (freed after boot via release_pinned_staging()), saturating
             # PCIe Gen5 NVMe (~11-13 GB/s) with ZERO Linux page-cache bloat or swap pressure!
-            max_exp_len = max((int(em["length"]) for em in hdr.experts), default=0)
+            max_exp_len = max(
+                (int(em.get("padded", (int(em["length"]) + 4095) & ~4095)) for em in hdr.experts),
+                default=0,
+            )
             stage = _get_pinned_staging(max_exp_len, device)
             pin_bufs = stage["bufs"]
             pin_mvs = stage["mvs"]
@@ -650,7 +658,16 @@ class LexiconV4MoELayer:
             has_fadv = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
 
             to_load = [
-                (e, int(em["offset"]), int(em["length"]), et1[e], el1[e], et2[e], el2[e])
+                (
+                    e,
+                    int(em["offset"]),
+                    int(em["length"]),
+                    int(em.get("padded", (int(em["length"]) + 4095) & ~4095)),
+                    et1[e],
+                    el1[e],
+                    et2[e],
+                    el2[e],
+                )
                 for e, em in enumerate(hdr.experts)
                 if el1[e] >= 0
             ]
@@ -682,20 +699,20 @@ class LexiconV4MoELayer:
                             slot_busy[bi] = False
 
                     if len(batch) == 1:
-                        _, eoff, elen, *_ = batch[0]
-                        _pread_boot_expert(fd_buf, fd_dir, eoff, elen, pin_bufs[slots[0]], pin_mvs[slots[0]], has_fadv)
+                        _, eoff, elen, epad, *_ = batch[0]
+                        _pread_boot_expert(fd_buf, fd_dir, eoff, elen, pin_bufs[slots[0]], pin_mvs[slots[0]], has_fadv, epadded=epad)
                     else:
                         futs = [
                             pool.submit(
                                 _pread_boot_expert,
-                                fd_buf, fd_dir, item[1], item[2], pin_bufs[bi], pin_mvs[bi], has_fadv,
+                                fd_buf, fd_dir, item[1], item[2], pin_bufs[bi], pin_mvs[bi], has_fadv, item[3],
                             )
                             for item, bi in zip(batch, slots)
                         ]
                         for f in futs:
                             f.result()
 
-                    for (e, eoff, elen, t1, l1, t2, l2), bi in zip(batch, slots):
+                    for (e, eoff, elen, epad, t1, l1, t2, l2), bi in zip(batch, slots):
                         if tp_size == 1:
                             p0_1, p1_1, p2_1, sc_1, nxt = _pin_view_matrix_planes(
                                 pin_bufs[bi], 0, fc1_n_full, H, t1, codec=codec

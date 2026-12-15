@@ -1488,6 +1488,9 @@ def ldlq_quantize_trellis_v3(
         )
         sc_out = c_refit.squeeze(-1).to(torch.float16).contiguous()
     else:
-        sc_out = (rms * beta_use).squeeze(-1).to(torch.float16).contiguous()
+        num = (W_orig * Q_raw).sum(dim=-1)
+        den = Q_raw.pow(2).sum(dim=-1).clamp_min(1e-12)
+        c_opt = torch.where(den > 1e-12, num / den, (rms * beta_use).squeeze(-1))
+        sc_out = c_opt.to(torch.float16).contiguous()
         Q = Q_raw * sc_out.float().unsqueeze(-1)
     return Q, p0_soa, sc_out

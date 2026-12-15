@@ -109,10 +109,17 @@ class V4TierSlotAllocator:
         self.tier_fc1 = [int(t) for t in tier_fc1]
         self.tier_fc2 = [int(t) for t in tier_fc2]
         self.pinned = set(int(e) for e in pinned_experts)
-        self.n_pin_fc1 = [0] * 5
-        self.n_pin_fc2 = [0] * 5
-        self.n_cache_fc1 = [int(c) for c in n_cache_fc1]
-        self.n_cache_fc2 = [int(c) for c in n_cache_fc2]
+        self.n_tiers = max(
+            5,
+            len(n_cache_fc1),
+            len(n_cache_fc2),
+            (max(self.tier_fc1) + 1) if self.tier_fc1 else 0,
+            (max(self.tier_fc2) + 1) if self.tier_fc2 else 0,
+        )
+        self.n_pin_fc1 = [0] * self.n_tiers
+        self.n_pin_fc2 = [0] * self.n_tiers
+        self.n_cache_fc1 = [int(n_cache_fc1[t]) if t < len(n_cache_fc1) else 0 for t in range(self.n_tiers)]
+        self.n_cache_fc2 = [int(n_cache_fc2[t]) if t < len(n_cache_fc2) else 0 for t in range(self.n_tiers)]
 
         self.half_life = max(1.0, float(half_life))
         self.gamma = 0.5 ** (1.0 / self.half_life)
@@ -149,14 +156,14 @@ class V4TierSlotAllocator:
                 if self.n_cache_fc2[t2] < 1:
                     self.n_cache_fc2[t2] = 1
 
-        self.total_slots_fc1 = [self.n_pin_fc1[t] + self.n_cache_fc1[t] for t in range(5)]
-        self.total_slots_fc2 = [self.n_pin_fc2[t] + self.n_cache_fc2[t] for t in range(5)]
+        self.total_slots_fc1 = [self.n_pin_fc1[t] + self.n_cache_fc1[t] for t in range(self.n_tiers)]
+        self.total_slots_fc2 = [self.n_pin_fc2[t] + self.n_cache_fc2[t] for t in range(self.n_tiers)]
 
         self.free_fc1: list[deque[int]] = [
-            deque(range(self.n_pin_fc1[t], self.total_slots_fc1[t])) for t in range(5)
+            deque(range(self.n_pin_fc1[t], self.total_slots_fc1[t])) for t in range(self.n_tiers)
         ]
         self.free_fc2: list[deque[int]] = [
-            deque(range(self.n_pin_fc2[t], self.total_slots_fc2[t])) for t in range(5)
+            deque(range(self.n_pin_fc2[t], self.total_slots_fc2[t])) for t in range(self.n_tiers)
         ]
         # Resident cold experts ordered LRU (front) -> MRU (back) as tie-breaker: e -> (s1, s2)
         self.lru: OrderedDict[int, tuple[int, int]] = OrderedDict()
@@ -448,8 +455,9 @@ def compute_layer_cache_plan(
     pin_fraction_of_kept: float = 0.15,
     min_cache_per_active_tier: int = 8,
     force_pin_experts: set[int] | None = None,
+    n_tiers: int | None = None,
 ) -> tuple[set[int], list[int], list[int], list[int]]:
-    """Split experts into `(pinned_set, n_cache_fc1[5], n_cache_fc2[5], warm_preload_list)`.
+    """Split experts into `(pinned_set, n_cache_fc1[n_tiers], n_cache_fc2[n_tiers], warm_preload_list)`.
 
     - `keep_fraction`: target fraction of total layer bytes kept resident in GPU RAM (e.g. 0.62).
     - `pin_fraction_of_kept`: fraction of resident experts permanently pinned (remaining slots
@@ -458,6 +466,11 @@ def compute_layer_cache_plan(
       promoted to the front of the existing pin budget with ZERO extra RAM!
     """
     E = len(tier_fc1)
+    nt = max(
+        int(n_tiers) if n_tiers is not None else 5,
+        (max(tier_fc1) + 1) if tier_fc1 else 0,
+        (max(tier_fc2) + 1) if tier_fc2 else 0,
+    )
     keep_fraction = max(0.20, min(1.0, float(keep_fraction)))
     total_bytes = sum(expert_lengths)
     target_bytes = int(total_bytes * keep_fraction)
@@ -483,24 +496,24 @@ def compute_layer_cache_plan(
     all_cold = [e for e in priority_order if e not in pinned]
 
     if not all_cold:
-        return pinned, [0] * 5, [0] * 5, []
+        return pinned, [0] * nt, [0] * nt, []
 
-    cold_fc1 = [0] * 5
-    cold_fc2 = [0] * 5
+    cold_fc1 = [0] * nt
+    cold_fc2 = [0] * nt
     for e in all_cold:
         cold_fc1[tier_fc1[e]] += 1
         cold_fc2[tier_fc2[e]] += 1
 
     # Distribute cache slots across tiers proportional to cold count (ensuring >= warm_cold + min floor!)
-    warm_fc1 = [0] * 5
-    warm_fc2 = [0] * 5
+    warm_fc1 = [0] * nt
+    warm_fc2 = [0] * nt
     for e in warm_cold:
         warm_fc1[tier_fc1[e]] += 1
         warm_fc2[tier_fc2[e]] += 1
 
-    n_cache_fc1 = [0] * 5
-    n_cache_fc2 = [0] * 5
-    for t in range(5):
+    n_cache_fc1 = [0] * nt
+    n_cache_fc2 = [0] * nt
+    for t in range(nt):
         if cold_fc1[t] > 0:
             want = max(warm_fc1[t], min(cold_fc1[t], min_cache_per_active_tier))
             n_cache_fc1[t] = min(cold_fc1[t], want)
@@ -610,7 +623,8 @@ class V4LayerPager:
         self.E = allocator.E
         self.offsets = [int(em["offset"]) for em in experts_meta]
         self.lengths = [int(em["length"]) for em in experts_meta]
-        self.max_expert_bytes = max(self.lengths, default=0)
+        self.padded = [int(em.get("padded", align_up(int(em["length"]), 4096))) for em in experts_meta]
+        self.max_expert_bytes = max(self.padded, default=0)
 
         self.fd = os.open(self.file_path, os.O_RDONLY)
         self.fd_direct = -1
@@ -715,19 +729,21 @@ class V4LayerPager:
         """Zero-copy O_DIRECT libc.pread directly into aligned pinned buffer (thread-safe, zero GIL!)."""
         off = self.offsets[e]
         elen = self.lengths[e]
+        epadded = self.padded[e]
         fd_dir = getattr(self, "fd_direct", -1)
         if (
             fd_dir >= 0
             and dst_buf is not None
             and _LIBC_PREAD is not None
             and (off & 4095) == 0
-            and (elen & 4095) == 0
+            and (epadded & 4095) == 0
+            and int(dst_buf.numel()) >= epadded
         ):
             ptr = int(dst_buf.data_ptr())
             if (ptr & 4095) == 0:
                 got = 0
-                while got < elen:
-                    n = _LIBC_PREAD(fd_dir, ptr + got, elen - got, off + got)
+                while got < epadded:
+                    n = _LIBC_PREAD(fd_dir, ptr + got, epadded - got, off + got)
                     if n < 0:
                         err = ctypes.get_errno()
                         if err == errno.EINTR:
@@ -735,11 +751,13 @@ class V4LayerPager:
                         # Fall back cleanly to buffered pread if filesystem rejects O_DIRECT
                         break
                     if n == 0:
-                        raise EOFError(f"Truncated O_DIRECT pread L{self.layer_index} e={e}: {got}/{elen}")
+                        if got >= elen:
+                            break
+                        raise EOFError(f"Truncated O_DIRECT pread L{self.layer_index} e={e}: {got}/{epadded}")
                     got += int(n)
-                if got == elen:
+                if got >= elen:
                     if record_bytes:
-                        self.bytes_read += elen
+                        self.bytes_read += got
                     return elen
         got = 0
         while got < elen:
@@ -947,8 +965,8 @@ class V4LayerPager:
 
         # Verify all non-pinned active experts (resident + missing) fit simultaneously in cache slots
         # so loading `missing` NEVER evicts another resident expert needed by this same decode step!
-        c1 = [0] * 5
-        c2 = [0] * 5
+        c1 = [0] * self.alloc.n_tiers
+        c2 = [0] * self.alloc.n_tiers
         fits_single = True
         for e in res_cold:
             t1, t2 = self.alloc.tier_fc1[e], self.alloc.tier_fc2[e]
@@ -1002,8 +1020,8 @@ class V4LayerPager:
         while rem:
             wave: list[int] = []
             nxt_rem: list[int] = []
-            c1 = [0] * 5
-            c2 = [0] * 5
+            c1 = [0] * self.alloc.n_tiers
+            c2 = [0] * self.alloc.n_tiers
             for e in rem:
                 t1, t2 = self.alloc.tier_fc1[e], self.alloc.tier_fc2[e]
                 if c1[t1] < self.alloc.n_cache_fc1[t1] and c2[t2] < self.alloc.n_cache_fc2[t2]:
@@ -1078,8 +1096,8 @@ class V4LayerPager:
         async_thr = self.prefill_async_min_share * float(T)
 
         sync_pick: list[int] = []
-        c1 = [0] * 5
-        c2 = [0] * 5
+        c1 = [0] * self.alloc.n_tiers
+        c2 = [0] * self.alloc.n_tiers
         if sync_cap > 0:
             proj_hit = res_hit_ratio
             for m, e in miss_active:
@@ -1213,11 +1231,13 @@ class V4LayerPager:
 
 
 class V4GlobalPager:
-    """Single zero-CUDA background NVMe prefetcher thread serving all paged `.lex4` layers."""
+    """Zero-CUDA multi-worker QD=6..8 background NVMe prefetcher serving all paged `.lex4` layers."""
 
-    def __init__(self, device: torch.device, ring_slots: int = 16, max_slot_bytes: int = 0):
+    def __init__(self, device: torch.device, ring_slots: int = 24, max_slot_bytes: int = 0):
         self.device = device
-        self.ring_slots = int(ring_slots)
+        env_slots = int(os.environ.get("LEX4_PAGER_RING_SLOTS", "0") or "0")
+        self.ring_slots = max(int(ring_slots), env_slots) if env_slots > 0 else int(ring_slots)
+        self._io_qd = max(1, min(16, int(os.environ.get("LEX4_PAGER_QD", "6") or "6")))
         self.slot_bytes = align_up(max_slot_bytes, 4096) if max_slot_bytes > 0 else 0
         self.layers: dict[int, V4LayerPager] = {}
         self._layer_list: list[V4LayerPager] = []
@@ -1249,6 +1269,8 @@ class V4GlobalPager:
         self._in_flight: set[tuple[int, int]] = set()
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
+        self._io_pool: ThreadPoolExecutor | None = None
+        self._io_sem: threading.Semaphore | None = None
         self.total_commits = 0
         self.total_misses_seen = 0
         self._step_counter = 0
@@ -1340,6 +1362,9 @@ class V4GlobalPager:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_ev.clear()
+        if self._io_qd > 1 and self._io_pool is None:
+            self._io_pool = ThreadPoolExecutor(max_workers=self._io_qd, thread_name_prefix="lex4-nvme")
+            self._io_sem = threading.Semaphore(self._io_qd)
         self._thread = threading.Thread(target=self._io_loop, name="lexicon-v4-pager-io", daemon=True)
         self._thread.start()
 
@@ -1348,26 +1373,49 @@ class V4GlobalPager:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        if self._io_pool is not None:
+            self._io_pool.shutdown(wait=True, cancel_futures=True)
+            self._io_pool = None
+            self._io_sem = None
         for lp in self._layer_list:
             lp.close()
 
+    def _run_one_pread(self, lp: V4LayerPager, e: int, buf_id: int) -> None:
+        key = (lp.layer_index, e)
+        try:
+            lp.pread_expert_into_buf(e, self._ring_bufs[buf_id], self._ring_mvs[buf_id], record_bytes=True)
+            self.total_misses_seen += 1
+            self._ready_q.put((lp.layer_index, e, buf_id))
+        except Exception:
+            self._free_ring.put(buf_id)
+            with self._lock:
+                self._in_flight.discard(key)
+        finally:
+            if self._io_sem is not None:
+                self._io_sem.release()
+
     def _io_loop(self) -> None:
-        """Pure CPU + POSIX O_DIRECT NVMe IO loop (ZERO CUDA calls -> 100% deadlock-free!)."""
+        """Pure CPU + POSIX O_DIRECT NVMe IO loop (QD=6..8 parallel pread, ZERO CUDA calls!)."""
         while not self._stop_ev.is_set():
             if self.step_mode == "fast":
                 time.sleep(0.001)
                 continue
             did_work = False
             for lp in self._layer_list:
-                if self.step_mode == "fast":
+                if self.step_mode == "fast" or self._stop_ev.is_set():
                     break
                 flags = lp.miss_flags_np
                 # Flag protocol: 0=idle, 1=hit (LRU touch on main thread), 2=miss (fetch from NVMe!)
                 nz = np.flatnonzero(flags == 2)
                 if nz.size == 0:
                     continue
+                # Prioritize highest decayed-score misses first so heaviest domain experts warm immediately
+                if nz.size > 1:
+                    scores = lp.alloc.score[nz]
+                    order = np.argsort(-scores)
+                    nz = nz[order]
                 for raw_e in nz:
-                    if self.step_mode == "fast":
+                    if self.step_mode == "fast" or self._stop_ev.is_set():
                         break
                     e = int(raw_e)
                     key = (lp.layer_index, e)
@@ -1384,17 +1432,26 @@ class V4GlobalPager:
                         with self._lock:
                             self._in_flight.discard(key)
                         break
-                    try:
-                        lp.pread_expert_into_buf(e, self._ring_bufs[buf_id], self._ring_mvs[buf_id], record_bytes=True)
-                        self.total_misses_seen += 1
-                        self._ready_q.put((lp.layer_index, e, buf_id))
+                    if self._io_pool is not None and self._io_sem is not None:
+                        if not self._io_sem.acquire(timeout=0.005):
+                            self._free_ring.put(buf_id)
+                            with self._lock:
+                                self._in_flight.discard(key)
+                            break
+                        self._io_pool.submit(self._run_one_pread, lp, e, buf_id)
                         did_work = True
-                    except Exception:
-                        self._free_ring.put(buf_id)
-                        with self._lock:
-                            self._in_flight.discard(key)
+                    else:
+                        try:
+                            lp.pread_expert_into_buf(e, self._ring_bufs[buf_id], self._ring_mvs[buf_id], record_bytes=True)
+                            self.total_misses_seen += 1
+                            self._ready_q.put((lp.layer_index, e, buf_id))
+                            did_work = True
+                        except Exception:
+                            self._free_ring.put(buf_id)
+                            with self._lock:
+                                self._in_flight.discard(key)
             if not did_work:
-                time.sleep(0.0003)  # 0.3 ms idle poll
+                time.sleep(0.0002)  # 0.2 ms idle poll
 
     def _recycle_completed_buffers(self) -> None:
         while self._pending_recycle:
@@ -1606,7 +1663,7 @@ if _HAS_TRITON:
         BLOCK_E: tl.constexpr,
         TOP_K: tl.constexpr,
         TOPK_BLOCK: tl.constexpr,
-        IS_SIGMOID: tl.constexpr,
+        SCORE_MODE: tl.constexpr,
         HAS_BIAS: tl.constexpr,
         RENORMALIZE: tl.constexpr,
         WRITE_FLAGS: tl.constexpr,
@@ -1643,8 +1700,11 @@ if _HAS_TRITON:
             logits = tl.load(logits_ptr + pid * logits_row_stride + e_offs, mask=in_range, other=neg_inf).to(tl.float32)
             loc_e = tl.load(e_to_loc_ptr + e_offs, mask=in_range, other=-1)
 
-            if IS_SIGMOID:
+            if SCORE_MODE == 1:
                 scores = tl.sigmoid(logits)
+            elif SCORE_MODE == 2:
+                sp = tl.where(logits > 20.0, logits, tl.log(1.0 + tl.exp(tl.where(in_range, logits, -1e9))))
+                scores = tl.sqrt(tl.maximum(sp, 0.0))
             else:
                 m_val = tl.max(logits, axis=0)
                 ex = tl.exp(tl.where(in_range, logits - m_val, neg_inf))
@@ -1728,13 +1788,15 @@ def fused_route_resident_cuda(
     """
     E = int(e_to_loc.shape[0])
     T = int(router_logits.shape[0])
+    score_mode_map = {"softmax": 0, "sigmoid": 1, "sqrtsoftplus": 2}
+    score_mode = score_mode_map.get(scoring_func, -1)
     if (
         not router_logits.is_cuda
         or E > 1024
         or top_k > 32
         or router_logits.dtype not in (torch.float32, torch.bfloat16)
         or (bias is not None and bias.dtype not in (torch.float32, torch.bfloat16))
-        or scoring_func not in ("sigmoid", "softmax")
+        or score_mode < 0
     ):
         return None
     ext, empty_f32, empty_i32 = _get_route_ext_and_empties(router_logits.device)
@@ -1748,7 +1810,7 @@ def fused_route_resident_cuda(
     out_w = torch.empty((T, top_k), dtype=torch.float32, device=router_logits.device)
     ext.v43_fused_route_resident(
         logits_c, bias_arg, e_to_loc, out_ids, out_w, flags_arg, mass_arg,
-        int(top_k), scoring_func == "sigmoid", bool(renormalize), float(scale), float(miss_thr),
+        int(top_k), int(score_mode), bool(renormalize), float(scale), float(miss_thr),
     )
     return out_w, out_ids
 
@@ -1816,7 +1878,7 @@ def reroute_to_resident(
             out_w.stride(0), out_ids.stride(0),
             float(scale), float(miss_thr), E,
             BLOCK_E=block_e, TOP_K=int(top_k), TOPK_BLOCK=topk_block,
-            IS_SIGMOID=(scoring_func == "sigmoid"),
+            SCORE_MODE=1 if scoring_func == "sigmoid" else (2 if scoring_func == "sqrtsoftplus" else 0),
             HAS_BIAS=(bias is not None),
             RENORMALIZE=bool(renormalize),
             WRITE_FLAGS=(flags_gpu is not None),
@@ -1847,6 +1909,8 @@ def reroute_to_resident(
     logits_f = router_logits.float()
     if scoring_func == "sigmoid":
         scores = torch.sigmoid(logits_f)
+    elif scoring_func == "sqrtsoftplus":
+        scores = torch.nn.functional.softplus(logits_f).sqrt()
     else:
         scores = torch.softmax(logits_f, dim=-1)
     sel = scores + bias.float().unsqueeze(0) if bias is not None else scores

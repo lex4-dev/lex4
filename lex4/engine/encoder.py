@@ -157,8 +157,54 @@ def dequant_fp8_block128(w_fp8: torch.Tensor, scale_inv: torch.Tensor) -> torch.
 
 
 def _is_mtp_key(key: str) -> bool:
-    """Return True for Multi-Token Prediction (MTP) draft layers (kept native BF16, never encoded)."""
-    return key.startswith("mtp.") or ".mtp." in key
+    """Return True for Multi-Token Prediction (MTP) / DSpark draft layers (never encoded as trunk)."""
+    return key.startswith(("mtp.", "dspark.")) or ".mtp." in key or ".dspark." in key
+
+
+_FP4_E2M1_TABLE_CPU = torch.tensor(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=torch.float32,
+)
+_FP4_E2M1_TABLES: dict[str, torch.Tensor] = {}
+
+
+def _ue8m0_to_float32(scale: torch.Tensor) -> torch.Tensor:
+    """Decode OCP MXFP E8M0 scale tensor (float8_e8m0fnu or uint8 raw bits) to exact float32."""
+    if scale.dtype == torch.uint8:
+        u = scale.to(torch.int32)
+        out = torch.ldexp(torch.ones_like(u, dtype=torch.float32), u - 127)
+        return torch.where(u == 255, torch.tensor(float("nan"), device=scale.device), out)
+    return scale.to(torch.float32)
+
+
+def dequant_mxfp4_block32(w_raw: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Bit-exact OCP MXFP4 E2M1 block-32 dequantizer matching DeepSeek-V4.1 `inference/convert.py`.
+
+    `w_raw`: `[out_dim, in_dim // 2]` packed nibbles (uint8/int8/float4_e2m1fn_x2), low nibble first.
+    `scale`: `[out_dim, in_dim // 32]` E8M0 (float8_e8m0fnu or uint8) power-of-two block scales.
+    """
+    dev = w_raw.device
+    dev_key = str(dev)
+    lut = _FP4_E2M1_TABLES.get(dev_key)
+    if lut is None:
+        lut = _FP4_E2M1_TABLE_CPU.to(dev)
+        _FP4_E2M1_TABLES[dev_key] = lut
+    u8 = w_raw.view(torch.uint8)
+    out_dim, half_in = int(u8.shape[0]), int(u8.shape[1])
+    in_dim = half_in * 2
+    low = (u8 & 0x0F).to(torch.int64)
+    high = ((u8 >> 4) & 0x0F).to(torch.int64)
+    vals = torch.stack((lut[low], lut[high]), dim=-1).reshape(out_dim, in_dim // 32, 32)
+    sc = _ue8m0_to_float32(scale).reshape(out_dim, in_dim // 32, 1)
+    return (vals * sc).reshape(out_dim, in_dim).to(torch.bfloat16)
+
+
+def dequant_fp8_block32(w_fp8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Block-32x32 FP8 (E4M3 + UE8M0/FP32 scale) dequantizer for DeepSeek-V4.1 linear/expert weights."""
+    M, N = int(w_fp8.shape[0]), int(w_fp8.shape[1])
+    w = w_fp8.to(torch.float32).view(M // 32, 32, N // 32, 32)
+    s = _ue8m0_to_float32(scale).view(M // 32, 1, N // 32, 1)
+    return (w * s).reshape(M, N).to(torch.bfloat16)
 
 
 def _dequant_maybe_fp8(
@@ -184,15 +230,30 @@ def _dequant_maybe_fp8(
                     sc[e].to(device, non_blocking=True),
                 ).cpu()
             return out
+    # DeepSeek-V4.1 OCP MXFP4 / FP8 block-32 format: `<prefix>.weight` + `<prefix>.scale`
+    if key.endswith(".weight"):
+        ds_sc_key = key[:-7] + ".scale"
+        if ds_sc_key in keys:
+            sc = sf.get_tensor(ds_sc_key)
+            if t.ndim == 2 and t.dtype != torch.float8_e4m3fn and int(t.shape[0]) == int(sc.shape[0]) and int(t.shape[1]) == int(sc.shape[1]) * 16:
+                return dequant_mxfp4_block32(
+                    t.to(device, non_blocking=True),
+                    sc.to(device, non_blocking=True),
+                ).cpu()
+            if t.ndim == 2 and t.dtype == torch.float8_e4m3fn and int(t.shape[0]) == int(sc.shape[0]) * 32 and int(t.shape[1]) == int(sc.shape[1]) * 32:
+                return dequant_fp8_block32(
+                    t.to(device, non_blocking=True),
+                    sc.to(device, non_blocking=True),
+                ).cpu()
     return t.to(torch.bfloat16).contiguous()
 
 
 class UniversalMoESource:
     """Model-agnostic safetensors shard index & layer weight loader.
 
-    Supports both per-expert 2D checkpoints (GLM, DeepSeek, Qwen3-MoE, FP8 block-128)
+    Supports per-expert 2D checkpoints (GLM, DeepSeek-V3/V4.1 MXFP4 & FP8, Qwen3-MoE)
     and fused 3D expert tensors (`gate_up_proj [E, 2*I, H]`, `down_proj [E, H, I]`,
-    as used by Qwen4-35B-A3B and Llama-4), while strictly excluding `mtp.` draft layers.
+    as used by Qwen4-35B-A3B and Llama-4), while strictly excluding `mtp.`/`dspark.` draft layers.
     """
 
     def __init__(self, source_dir: str | Path, spec: MoEModelSpec, non_moe_dir: str | Path | None = None):
@@ -201,8 +262,22 @@ class UniversalMoESource:
         self.spec = spec
         self.layer_shards: dict[int, list[str]] = {L: [] for L in spec.moe_layers}
         self.layer_prefix: str = "model.layers."
+        self.experts_subpath: str = ".mlp.experts."
         self.bias_map: dict[int, tuple[str, str]] = {}
         self._index_shards()
+
+    @staticmethod
+    def _parse_layer_key(k: str) -> tuple[str, int] | None:
+        if _is_mtp_key(k):
+            return None
+        parts = k.split(".")
+        if "layers" not in parts:
+            return None
+        li = parts.index("layers")
+        if li + 1 >= len(parts) or not parts[li + 1].isdigit():
+            return None
+        prefix = ".".join(parts[:li + 1]) + "."
+        return prefix, int(parts[li + 1])
 
     def _index_shards(self) -> None:
         want = set(self.spec.moe_layers)
@@ -211,18 +286,16 @@ class UniversalMoESource:
             wm = json.loads(idx_file.read_text()).get("weight_map", {})
             by_l: dict[int, set[str]] = {L: set() for L in want}
             for k, fname in wm.items():
-                if _is_mtp_key(k) or ".layers." not in k:
+                parsed = self._parse_layer_key(k)
+                if parsed is None:
                     continue
-                parts = k.split(".")
-                li = parts.index("layers")
-                if li + 1 >= len(parts) or not parts[li + 1].isdigit():
-                    continue
-                L = int(parts[li + 1])
+                pref, L = parsed
                 if L in want:
-                    if ".mlp.experts." in k:
-                        self.layer_prefix = ".".join(parts[:li + 1]) + "."
+                    if ".mlp.experts." in k or ".ffn.experts." in k:
+                        self.layer_prefix = pref
+                        self.experts_subpath = ".ffn.experts." if ".ffn.experts." in k else ".mlp.experts."
                         by_l[L].add(str(self.source_dir / fname))
-                    elif k.endswith("e_score_correction_bias"):
+                    elif k.endswith("e_score_correction_bias") or k.endswith(".ffn.gate.bias") or k.endswith(".mlp.gate.bias"):
                         self.bias_map[L] = (str(self.source_dir / fname), k)
             for L, s in by_l.items():
                 self.layer_shards[L] = sorted(s)
@@ -231,19 +304,17 @@ class UniversalMoESource:
                 with safe_open(f, framework="pt", device="cpu") as sf:
                     hit = set()
                     for k in sf.keys():
-                        if _is_mtp_key(k) or ".layers." not in k:
+                        parsed = self._parse_layer_key(k)
+                        if parsed is None:
                             continue
-                        parts = k.split(".")
-                        li = parts.index("layers")
-                        if li + 1 >= len(parts) or not parts[li + 1].isdigit():
-                            continue
-                        L = int(parts[li + 1])
+                        pref, L = parsed
                         if L not in want:
                             continue
-                        if ".mlp.experts." in k:
-                            self.layer_prefix = ".".join(parts[:li + 1]) + "."
+                        if ".mlp.experts." in k or ".ffn.experts." in k:
+                            self.layer_prefix = pref
+                            self.experts_subpath = ".ffn.experts." if ".ffn.experts." in k else ".mlp.experts."
                             hit.add(L)
-                        elif k.endswith("e_score_correction_bias"):
+                        elif k.endswith("e_score_correction_bias") or k.endswith(".ffn.gate.bias") or k.endswith(".mlp.gate.bias"):
                             self.bias_map[L] = (f, k)
                     for L in hit:
                         self.layer_shards[L].append(f)
@@ -254,15 +325,14 @@ class UniversalMoESource:
             if nm_idx.exists():
                 wm = json.loads(nm_idx.read_text()).get("weight_map", {})
                 for k, fname in wm.items():
-                    if _is_mtp_key(k):
+                    parsed = self._parse_layer_key(k)
+                    if parsed is None:
                         continue
-                    if k.endswith("e_score_correction_bias") and ".layers." in k:
-                        parts = k.split(".")
-                        li = parts.index("layers")
-                        if li + 1 < len(parts) and parts[li + 1].isdigit():
-                            L = int(parts[li + 1])
-                            if L in want and L not in self.bias_map:
-                                self.bias_map[L] = (str(self.non_moe_dir / fname), k)
+                    _, L = parsed
+                    if L in want and L not in self.bias_map and (
+                        k.endswith("e_score_correction_bias") or k.endswith(".ffn.gate.bias") or k.endswith(".mlp.gate.bias")
+                    ):
+                        self.bias_map[L] = (str(self.non_moe_dir / fname), k)
 
     def load_router_bias(self, layer: int) -> torch.Tensor | None:
         if layer not in self.bias_map:
@@ -275,7 +345,7 @@ class UniversalMoESource:
     def load_layer_weights(self, layer: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Load `[E, I, H]` gate, `[E, I, H]` up, `[E, H, I]` down in BF16 on CPU."""
         E, H, I = self.spec.num_experts, self.spec.hidden_size, self.spec.intermediate_size
-        pref = f"{self.layer_prefix}{layer}.mlp.experts."
+        pref = f"{self.layer_prefix}{layer}{self.experts_subpath}"
         gate_w = torch.empty((E, I, H), dtype=torch.bfloat16)
         up_w = torch.empty((E, I, H), dtype=torch.bfloat16)
         down_w = torch.empty((E, H, I), dtype=torch.bfloat16)
@@ -287,7 +357,7 @@ class UniversalMoESource:
             with safe_open(f, framework="pt", device="cpu") as sf:
                 keys = set(sf.keys())
                 for k in sorted(keys):
-                    if not k.startswith(pref) or k.endswith("_scale_inv"):
+                    if not k.startswith(pref) or k.endswith("_scale_inv") or k.endswith(".scale"):
                         continue
                     rem = k[len(pref):]
                     # 1) Fused 3D expert tensors (Qwen4-35B-A3B, Qwen3.5, Llama-4):
@@ -358,13 +428,13 @@ class UniversalMoESource:
 
 def route_tokens(logits: torch.Tensor, bias: torch.Tensor | None, spec: MoEModelSpec):
     lg = logits.float()
-    if spec.scoring_func == "sigmoid":
-        scores = torch.sigmoid(lg)
+    if spec.scoring_func in ("sigmoid", "sqrtsoftplus"):
+        scores = torch.sigmoid(lg) if spec.scoring_func == "sigmoid" else torch.nn.functional.softplus(lg).sqrt()
         biased = scores + bias.float().unsqueeze(0) if bias is not None else scores
         _, topk_ids = torch.topk(biased, k=spec.top_k, dim=-1, largest=True, sorted=False)
         topk_w = scores.gather(1, topk_ids)
         if spec.norm_topk_prob:
-            topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-20)
         topk_w = topk_w * spec.routed_scaling_factor
     else:
         probs = torch.softmax(lg, dim=-1)
@@ -1124,6 +1194,307 @@ def make_uniform_allocation(
     return out_path
 
 
+def make_hotcold_allocation(
+    source_dir: str | Path,
+    work_dir: str | Path,
+    *,
+    hot_tier: int = 3,
+    cold_tier: int = 0,
+    hot_count: int = 96,
+    critical_layers: list[int] | None = None,
+    critical_hot_count: int | None = None,
+    priority_json: str | Path | None = None,
+    layers: list[int] | None = None,
+    non_moe_dir: str | Path | None = None,
+    codec: str = "trellis_l14_v3",
+) -> Path:
+    """Emit a two-zone Hot/Cold allocation JSON tailored for NVMe-paged 1x Spark MoE serving.
+
+    Hot experts (top `hot_count` per layer by priority or router-bias heuristic) get `hot_tier`
+    (e.g. T2=3.0 or T3=3.5 bpw), while cold NVMe experts get `cold_tier` (e.g. T0=2.0 bpw = 2x
+    faster NVMe paging & 2x more cold cache slots!). Critical boundary/Engram/drafter-tap layers
+    can allocate additional hot experts via `critical_layers` / `critical_hot_count`.
+    """
+    n_tiers = codec_num_tiers(codec)
+    assert 0 <= int(cold_tier) <= int(hot_tier) < n_tiers
+    spec = parse_moe_model_spec(source_dir, fallback_dir=non_moe_dir)
+    target_layers = layers if layers is not None else spec.moe_layers
+    Path(work_dir).mkdir(parents=True, exist_ok=True)
+    sc_bpw = scale_overhead_bpw(spec.hidden_size, spec.intermediate_size, spec.gated)
+    E = spec.num_experts
+    src = UniversalMoESource(source_dir, spec, non_moe_dir=non_moe_dir)
+
+    prio_data: dict[str, Any] = {}
+    if priority_json is not None and Path(priority_json).exists():
+        raw_p = json.loads(Path(priority_json).read_text())
+        prio_data = raw_p.get("layers", raw_p) if isinstance(raw_p, dict) else {}
+
+    crit_set = set(critical_layers or ())
+    crit_n = int(critical_hot_count) if critical_hot_count is not None else min(E, max(hot_count, E // 2))
+
+    alloc_layers: dict[str, Any] = {}
+    tot_code_bits = 0.0
+    tot_slots = 0
+    for L in target_layers:
+        k_hot = min(E, crit_n if L in crit_set else int(hot_count))
+        order: list[int] | None = None
+        rec = prio_data.get(str(L))
+        if isinstance(rec, dict) and "order" in rec and len(rec["order"]) == E:
+            order = [int(e) for e in rec["order"]]
+        elif isinstance(rec, list) and len(rec) == E:
+            if any(isinstance(x, float) for x in rec) or set(int(x) for x in rec) != set(range(E)):
+                order = sorted(range(E), key=lambda e: (-float(rec[e]), e))
+            else:
+                order = [int(e) for e in rec]
+        if order is None:
+            # Auxiliary-loss-free routing heuristic: over-selected (naturally hot) experts receive
+            # negative `e_score_correction_bias` during training to damp their routing rate.
+            bias = src.load_router_bias(L)
+            if bias is not None and bias.numel() == E:
+                order = [int(i) for i in torch.argsort(bias, descending=False).tolist()]
+            else:
+                order = list(range(E))
+        hot_set = set(order[:k_hot])
+        t1 = [int(hot_tier) if e in hot_set else int(cold_tier) for e in range(E)]
+        t2 = list(t1)
+        code_bpw = sum(2.0 + 0.5 * t for t in t1) / float(E)
+        eff_bpw = code_bpw + sc_bpw
+        tot_code_bits += sum(2.0 + 0.5 * t for t in t1)
+        tot_slots += E
+        alloc_layers[str(L)] = {
+            "code_bpw": round(code_bpw, 4),
+            "eff_bpw": round(eff_bpw, 4),
+            "hot_count": k_hot,
+            "pred_snr_db": None,
+            "tier_fc1": t1,
+            "tier_fc2": t2,
+        }
+
+    mean_code_bpw = tot_code_bits / max(tot_slots, 1)
+    mean_eff_bpw = mean_code_bpw + sc_bpw
+    total_params = len(target_layers) * E * (
+        (2 * spec.intermediate_size if spec.gated else spec.intermediate_size) * spec.hidden_size
+        + spec.hidden_size * spec.intermediate_size
+    )
+    est_gb = total_params * mean_eff_bpw / 8.0 / 1e9
+    est_gib = total_params * mean_eff_bpw / 8.0 / (1024.0 ** 3)
+    sfx = "_trellis_v3" if codec == "trellis_l14_v3" else ("_trellis" if codec == "trellis_l14" else "")
+    out_path = Path(work_dir) / f"allocation_{mean_eff_bpw:.2f}bpw_hotcold{sfx}.json"
+    out_path.write_text(json.dumps({
+        "model_arch": spec.model_arch,
+        "codec": codec,
+        "target_eff_bpw": round(mean_eff_bpw, 5),
+        "uniform_prior": 0.0,
+        "real_code_bpw": round(mean_code_bpw, 5),
+        "scale_bpw": round(sc_bpw, 5),
+        "real_eff_bpw": round(mean_eff_bpw, 5),
+        "est_moe_gb": round(est_gb, 3),
+        "est_moe_gib": round(est_gib, 3),
+        "hot_tier": int(hot_tier),
+        "cold_tier": int(cold_tier),
+        "hot_count": int(hot_count),
+        "critical_layers": sorted(crit_set),
+        "critical_hot_count": crit_n,
+        "layers": alloc_layers,
+    }, indent=2))
+    print(
+        f"Saved Hot/Cold allocation (hot=T{hot_tier} x{hot_count}, cold=T{cold_tier}, "
+        f"{mean_eff_bpw:.3f} eff bpw, {est_gb:.2f} GB / {est_gib:.2f} GiB MoE, codec={codec}) -> {out_path}",
+        flush=True,
+    )
+    return out_path
+
+
+@torch.no_grad()
+def run_stage2_encode_datafree(
+    source_dir: str | Path,
+    alloc_json: str | Path,
+    output_dir: str | Path,
+    *,
+    non_moe_dir: str | Path | None = None,
+    layers: list[int] | None = None,
+    codec: str = "trellis_l14_v3",
+    verify_tokens: int = 32,
+    device: torch.device | str = "cuda:0",
+) -> Path:
+    """Data-free Hadamard + Trellis-L14 v3 encoder (zero activation capture required!).
+
+    Uses closed-form per-row L2 optimal FP16 scale refit on Hadamard-rotated weights and runs
+    immediate synthetic GPU runtime SNR self-verification on every just-written `.lex4` layer.
+    Ideal for 500B+ MoEs (e.g. DeepSeek-V4.1-Flash-1214) that cannot fit uncompressed on 1x 128 GB GPU.
+    """
+    assert codec in ("trellis_l14_v3", "trellis_l14"), f"Data-free encode expects trellis_l14_v3 or trellis_l14, got {codec}"
+    dev = torch.device(device)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    spec = parse_moe_model_spec(source_dir, fallback_dir=non_moe_dir)
+    alloc = json.loads(Path(alloc_json).read_text())
+    target_layers = layers if layers is not None else spec.moe_layers
+    src = UniversalMoESource(source_dir, spec, non_moe_dir=non_moe_dir)
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    is_v3 = (codec == "trellis_l14_v3")
+    if is_v3:
+        g_bf16_u16, g_f32 = build_trellis_v3_lut(dev)
+        g_u16_np = g_bf16_u16.cpu().numpy()
+        cbs_blob = {tid: (g_u16_np, 1.0) for tid in range(7)}
+    else:
+        g_u8, g_f32, g_scale = build_trellis_l14_lut(dev)
+        g_u8_np = g_u8.cpu().numpy()
+        cbs_blob = {tid: (g_u8_np, g_scale) for tid in range(5)}
+
+    H128 = make_hadamard_128(dev, torch.float32)
+    E, H, I = spec.num_experts, spec.hidden_size, spec.intermediate_size
+    fc1_n = (2 * I) if spec.gated else I
+    ws_eval = LexiconV4Workspace(H, I, E, spec.top_k, dev, gated=spec.gated, init_max_tokens=max(64, verify_tokens))
+
+    manifest_path = out_dir / "lex4-manifest.json"
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {
+        "schema": "lexicon_v4",
+        "version": 3 if is_v3 else 2,
+        "codec": codec,
+        "encoder_recipe": {
+            "version": "4.5_datafree_trellis_l14_v3" if is_v3 else "4.5_datafree_trellis_l14",
+            "codec": codec,
+            "datafree": True,
+            "l2_row_refit": True,
+        },
+        "geometry": asdict(spec),
+        "target_eff_bpw": alloc["target_eff_bpw"],
+        "real_eff_bpw": alloc["real_eff_bpw"],
+        "group_size": 0,
+        "scale_dtype": "float16",
+        "layers": {},
+    }
+
+    print(
+        f"[Stage2-DataFree] codec={codec} | {len(target_layers)} layers x {E} experts (H={H}, I={I}) -> {out_dir}",
+        flush=True,
+    )
+    t_all = time.perf_counter()
+    for li, L in enumerate(target_layers):
+        fname = f"lex4-layer-{L:05d}.lex4"
+        fpath = out_dir / fname
+        if fpath.exists() and str(L) in manifest["layers"]:
+            print(f"[Stage2-DataFree] L{L:02d} ({li+1:2d}/{len(target_layers)}): {fname} exists -> skip", flush=True)
+            continue
+
+        tL = time.perf_counter()
+        l_alloc = alloc["layers"][str(L)]
+        tier_fc1 = [int(t) for t in l_alloc["tier_fc1"]]
+        tier_fc2 = [int(t) for t in l_alloc["tier_fc2"]]
+
+        gate_w, up_w, down_w = src.load_layer_weights(L, dev)
+        s_in, s_mid = make_layer_signs(L, H, I, dev)
+
+        # Build a small synthetic reference batch before freeing BF16 weights
+        ref_tuple = None
+        if verify_tokens > 0:
+            gen = torch.Generator(device=dev).manual_seed(202600 + L)
+            xv = torch.randn((verify_tokens, H), generator=gen, device=dev, dtype=torch.bfloat16)
+            idsv = torch.randint(0, E, (verify_tokens, spec.top_k), generator=gen, device=dev, dtype=torch.int32)
+            wv = torch.full((verify_tokens, spec.top_k), spec.routed_scaling_factor / spec.top_k, device=dev, dtype=torch.float32)
+            y_ref = torch.zeros((verify_tokens, H), device=dev, dtype=torch.float32)
+            lim = float(spec.swiglu_limit or 0.0)
+            for ti in range(verify_tokens):
+                x1 = xv[ti:ti+1].float()
+                for ki in range(spec.top_k):
+                    ei = int(idsv[ti, ki].item())
+                    g = x1 @ gate_w[ei].to(dev, dtype=torch.float32).t()
+                    u = x1 @ up_w[ei].to(dev, dtype=torch.float32).t()
+                    if lim > 0.0:
+                        g = g.clamp(max=lim)
+                        u = u.clamp(min=-lim, max=lim)
+                    mid = F.silu(g) * u
+                    y_ref[ti:ti+1] += wv[ti, ki] * (mid @ down_w[ei].to(dev, dtype=torch.float32).t())
+            ref_tuple = (xv, idsv, wv, y_ref)
+
+        expert_blobs: list[tuple[int, int, bytes]] = []
+        for e in range(E):
+            t1, t2 = tier_fc1[e], tier_fc2[e]
+            W_fc1 = torch.cat([gate_w[e].to(dev, dtype=torch.float32), up_w[e].to(dev, dtype=torch.float32)], dim=0)
+            W_fc1_r = apply_rht128(W_fc1, H128, s_in)
+            if is_v3:
+                _, p0_1, sc1 = ldlq_quantize_trellis_v3(W_fc1_r, t1, g_f32)
+            else:
+                _, p0_1, sc1 = ldlq_quantize_trellis_l14(W_fc1_r, t1, g_f32)
+            b1 = serialize_matrix_payload(fc1_n, H, t1, p0_1.cpu().numpy(), None, None, sc1.cpu().numpy(), group_size=0, scale_bytes=2, codec=codec)
+
+            W_fc2 = down_w[e].to(dev, dtype=torch.float32)
+            W_fc2_r = apply_rht128(W_fc2, H128, s_mid)
+            if is_v3:
+                _, p0_2, sc2 = ldlq_quantize_trellis_v3(W_fc2_r, t2, g_f32)
+            else:
+                _, p0_2, sc2 = ldlq_quantize_trellis_l14(W_fc2_r, t2, g_f32)
+            b2 = serialize_matrix_payload(H, I, t2, p0_2.cpu().numpy(), None, None, sc2.cpu().numpy(), group_size=0, scale_bytes=2, codec=codec)
+            expert_blobs.append((t1, t2, b1 + b2))
+
+        del gate_w, up_w, down_w
+        torch.cuda.empty_cache()
+
+        info = write_v4_layer(
+            str(fpath),
+            model_arch=spec.model_arch,
+            layer_index=L,
+            hidden_size=H,
+            intermediate_size=I,
+            num_experts=E,
+            top_k=spec.top_k,
+            activation=spec.activation,
+            swiglu_limit=spec.swiglu_limit,
+            gated=spec.gated,
+            group_size=0,
+            scale_dtype="float16",
+            s_in=s_in.cpu().numpy().astype(np.int8),
+            s_mid=s_mid.cpu().numpy().astype(np.int8),
+            codebooks_blob=cbs_blob,
+            expert_blobs=expert_blobs,
+            codec=codec,
+        )
+
+        eval_metrics = None
+        if ref_tuple is not None:
+            xv, idsv, wv, y_ref = ref_tuple
+            rt_layer = LexiconV4MoELayer.from_file(fpath, dev, tp_size=1, tp_rank=0)
+            y_rt = torch.empty_like(xv)
+            rt_layer.forward(xv, idsv, wv, y_rt, ws_eval)
+            torch.cuda.synchronize(dev)
+            diff = y_rt.float() - y_ref
+            mse = diff.pow(2).mean().item()
+            sig = y_ref.pow(2).mean().item()
+            snr = 10.0 * math.log10(max(sig, 1e-12) / max(mse, 1e-12))
+            cos = F.cosine_similarity(y_rt.float(), y_ref, dim=-1).mean().item()
+            eval_metrics = {"rt_snr_db": round(snr, 2), "rt_cos": round(cos, 5)}
+            del rt_layer, ref_tuple
+            torch.cuda.empty_cache()
+
+        dt = time.perf_counter() - tL
+        manifest["layers"][str(L)] = {
+            "file": fname,
+            "total_bytes": info["total_bytes"],
+            "eff_bpw": l_alloc["eff_bpw"],
+            "eval_runtime": eval_metrics,
+            "encode_s": round(dt, 1),
+        }
+        tmp_m = manifest_path.with_suffix(".json.tmp")
+        tmp_m.write_text(json.dumps(manifest, indent=2))
+        os.replace(tmp_m, manifest_path)
+        ev_s = f" | GPU-RT SNR={eval_metrics['rt_snr_db']:.2f}dB Cos={eval_metrics['rt_cos']:.5f}" if eval_metrics else ""
+        print(
+            f"[Stage2-DataFree] L{L:02d} ({li+1:2d}/{len(target_layers)}): {dt:5.1f}s | "
+            f"{info['total_bytes']/1e9:.2f} GB ({l_alloc['eff_bpw']:.3f} bpw){ev_s}",
+            flush=True,
+        )
+
+    total_gb = sum(v["total_bytes"] for v in manifest["layers"].values()) / 1e9
+    print(
+        f"[Stage2-DataFree] DONE! {len(manifest['layers'])} layers -> {out_dir} "
+        f"({total_gb:.2f} GB MoE on disk, elapsed {(time.perf_counter() - t_all)/60:.1f} min).",
+        flush=True,
+    )
+    return manifest_path
+
+
 @torch.no_grad()
 def run_stage2_encode(
     source_dir: str | Path,
@@ -1504,6 +1875,29 @@ def main(argv: list[str] | None = None) -> int:
     pu.add_argument("--layers", default=None)
     pu.add_argument("--codec", choices=("trellis_l14_v3", "trellis_l14", "symvq"), default="trellis_l14")
 
+    phc = sub.add_parser("hotcold", help="Emit two-zone Hot/Cold allocation JSON for NVMe-paged serving")
+    phc.add_argument("--source-dir", required=True)
+    phc.add_argument("--work-dir", required=True)
+    phc.add_argument("--hot-tier", type=int, default=3, choices=(0, 1, 2, 3, 4, 5, 6))
+    phc.add_argument("--cold-tier", type=int, default=0, choices=(0, 1, 2, 3, 4, 5, 6))
+    phc.add_argument("--hot-count", type=int, default=96)
+    phc.add_argument("--critical-layers", default=None, help="Comma/range list of boundary/Engram/tap layers")
+    phc.add_argument("--critical-hot-count", type=int, default=None)
+    phc.add_argument("--priority-json", default=None)
+    phc.add_argument("--non-moe-dir", default=None)
+    phc.add_argument("--layers", default=None)
+    phc.add_argument("--codec", choices=("trellis_l14_v3", "trellis_l14"), default="trellis_l14_v3")
+
+    p2df = sub.add_parser("stage2-datafree", help="Data-free Hadamard + Trellis-L14 v3 encode (no captures required)")
+    p2df.add_argument("--source-dir", required=True)
+    p2df.add_argument("--alloc-json", required=True)
+    p2df.add_argument("--output-dir", required=True)
+    p2df.add_argument("--non-moe-dir", default=None)
+    p2df.add_argument("--layers", default=None)
+    p2df.add_argument("--verify-tokens", type=int, default=32)
+    p2df.add_argument("--codec", choices=("trellis_l14_v3", "trellis_l14"), default="trellis_l14_v3")
+    p2df.add_argument("--device", default="cuda:0")
+
     p2 = sub.add_parser("stage2", help="Stage 2: encode `.lex4` layer files + GPU self-verify")
     p2.add_argument("--source-dir", required=True)
     p2.add_argument("--capture-dir", required=True, help="Single dir or comma-separated `label=path,...`")
@@ -1542,6 +1936,21 @@ def main(argv: list[str] | None = None) -> int:
         make_uniform_allocation(
             args.source_dir, args.work_dir, tier=args.tier,
             layers=layers, non_moe_dir=args.non_moe_dir, codec=args.codec,
+        )
+    elif args.cmd == "hotcold":
+        make_hotcold_allocation(
+            args.source_dir, args.work_dir,
+            hot_tier=args.hot_tier, cold_tier=args.cold_tier, hot_count=args.hot_count,
+            critical_layers=_parse_layers_arg(args.critical_layers),
+            critical_hot_count=args.critical_hot_count,
+            priority_json=args.priority_json,
+            layers=layers, non_moe_dir=args.non_moe_dir, codec=args.codec,
+        )
+    elif args.cmd == "stage2-datafree":
+        run_stage2_encode_datafree(
+            args.source_dir, args.alloc_json, args.output_dir,
+            non_moe_dir=args.non_moe_dir, layers=layers,
+            codec=args.codec, verify_tokens=args.verify_tokens, device=args.device,
         )
     elif args.cmd == "stage2":
         run_stage2_encode(

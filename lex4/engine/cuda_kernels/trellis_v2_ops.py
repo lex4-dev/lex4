@@ -1375,7 +1375,7 @@ TrellisPtrs5 make_tp5_v43(const std::vector<torch::Tensor>& p0s, const std::vect
 //    - Batched unified-memory SM uint4 streaming copy (2.2-2.9x faster than cudaMemcpyAsync H2D!)
 //    - Cold-DRAM cooperative SM121a BF16 GEMV (replaces slow cutlass_80_wmma on small-N/large-K!)
 // ---------------------------------------------------------------------------
-template <typename LOGIT_T, bool IS_SIGMOID, int MAX_PER_LANE>
+template <typename LOGIT_T, int SCORE_MODE, int MAX_PER_LANE>
 __global__ void v43_fused_route_resident_kernel(
     const LOGIT_T* __restrict__ logits_ptr,
     const void*    __restrict__ bias_ptr,
@@ -1406,11 +1406,11 @@ __global__ void v43_fused_route_resident_kernel(
             else v = __bfloat162float(lrow[e]);
         }
         scores[i] = v;
-        if constexpr (!IS_SIGMOID) {
+        if constexpr (SCORE_MODE == 0) {
             if (e < E) max_l = fmaxf(max_l, v);
         }
     }
-    if constexpr (!IS_SIGMOID) {
+    if constexpr (SCORE_MODE == 0) {
         #pragma unroll
         for (int off = 16; off >= 1; off >>= 1) max_l = fmaxf(max_l, __shfl_xor_sync(0xFFFFFFFFu, max_l, off));
         float sum_e = 0.0f;
@@ -1425,11 +1425,24 @@ __global__ void v43_fused_route_resident_kernel(
         float inv = 1.0f / fmaxf(sum_e, 1e-7f);
         #pragma unroll
         for (int i = 0; i < MAX_PER_LANE; ++i) scores[i] *= inv;
-    } else {
+    } else if constexpr (SCORE_MODE == 1) {
         #pragma unroll
         for (int i = 0; i < MAX_PER_LANE; ++i) {
             int e = lane + (i << 5);
             scores[i] = (e < E) ? (1.0f / (1.0f + __expf(-scores[i]))) : 0.0f;
+        }
+    } else {
+        // SCORE_MODE == 2: sqrtsoftplus (DeepSeek-V4 / V4.1: sqrt(log(1 + exp(x))))
+        #pragma unroll
+        for (int i = 0; i < MAX_PER_LANE; ++i) {
+            int e = lane + (i << 5);
+            if (e < E) {
+                float x = scores[i];
+                float sp = (x > 20.0f) ? x : log1pf(expf(x));
+                scores[i] = sqrtf(fmaxf(sp, 0.0f));
+            } else {
+                scores[i] = 0.0f;
+            }
         }
     }
 
@@ -1810,11 +1823,12 @@ void v43_fused_route_resident(
     torch::Tensor logits, torch::Tensor bias, torch::Tensor e_to_loc,
     torch::Tensor out_ids, torch::Tensor out_w,
     torch::Tensor flags, torch::Tensor mass,
-    int top_k, bool is_sigmoid, bool renormalize, double scale, double miss_thr)
+    int top_k, int score_mode, bool renormalize, double scale, double miss_thr)
 {
     int T = (int)logits.size(0), E = (int)logits.size(1);
     if (T <= 0) return;
     TORCH_CHECK(E <= 1024 && top_k <= 32, "v43_fused_route_resident requires E<=1024, top_k<=32");
+    TORCH_CHECK(score_mode >= 0 && score_mode <= 2, "v43_fused_route_resident score_mode must be 0(softmax), 1(sigmoid), or 2(sqrtsoftplus)");
     auto stream = at::cuda::getCurrentCUDAStream();
     const void* bp = (bias.numel() > 0) ? bias.data_ptr() : nullptr;
     bool bias_bf16 = (bp != nullptr) && (bias.scalar_type() == torch::kBFloat16);
@@ -1826,16 +1840,21 @@ void v43_fused_route_resident(
     float sc = (float)scale, mt = (float)miss_thr;
     bool l_bf16 = (logits.scalar_type() == torch::kBFloat16);
 
-    auto dispatch_e = [&]<typename LT, bool SIG>() {
+    auto dispatch_e = [&]<typename LT, int SM>() {
         const LT* lp = reinterpret_cast<const LT*>(logits.data_ptr());
-        if (E <= 320)      v43_fused_route_resident_kernel<LT, SIG, 10><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, T, E, top_k, renormalize, sc, mt);
-        else if (E <= 512) v43_fused_route_resident_kernel<LT, SIG, 16><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, T, E, top_k, renormalize, sc, mt);
-        else               v43_fused_route_resident_kernel<LT, SIG, 32><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, T, E, top_k, renormalize, sc, mt);
+        if (E <= 320)      v43_fused_route_resident_kernel<LT, SM, 10><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, T, E, top_k, renormalize, sc, mt);
+        else if (E <= 512) v43_fused_route_resident_kernel<LT, SM, 16><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, T, E, top_k, renormalize, sc, mt);
+        else               v43_fused_route_resident_kernel<LT, SM, 32><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, T, E, top_k, renormalize, sc, mt);
     };
-    if (!l_bf16 && is_sigmoid)       dispatch_e.template operator()<float, true>();
-    else if (!l_bf16 && !is_sigmoid) dispatch_e.template operator()<float, false>();
-    else if (l_bf16 && is_sigmoid)   dispatch_e.template operator()<__nv_bfloat16, true>();
-    else                             dispatch_e.template operator()<__nv_bfloat16, false>();
+    if (!l_bf16) {
+        if (score_mode == 0)      dispatch_e.template operator()<float, 0>();
+        else if (score_mode == 1) dispatch_e.template operator()<float, 1>();
+        else                      dispatch_e.template operator()<float, 2>();
+    } else {
+        if (score_mode == 0)      dispatch_e.template operator()<__nv_bfloat16, 0>();
+        else if (score_mode == 1) dispatch_e.template operator()<__nv_bfloat16, 1>();
+        else                      dispatch_e.template operator()<__nv_bfloat16, 2>();
+    }
 }
 
 void v43_sm_copy_batch_u4(

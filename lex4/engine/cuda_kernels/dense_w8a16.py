@@ -137,10 +137,11 @@ __global__ void v44_quant_bf16_to_fp8_row_kernel(
     const uint4* x_row = reinterpret_cast<const uint4*>(x_ptr + (int64_t)row * K);
     __shared__ float smem_max[8];
 
-    // Fast 1-pass register-cached path for K <= 4096 (covers 100% of Qwen4 core dense projections!)
-    if (K8 <= 512) {
+    // Fast 1-pass register-cached path for K <= 6144 (covers Qwen4 K<=4096 and DeepSeek-V4.1 K=5120!)
+    if (K8 <= 768) {
         float v0[8];
         float v1[8];
+        float v2[8];
         float amax = 0.0f;
         if (tid < K8) {
             uint4 u = __ldcs(x_row + tid);
@@ -159,6 +160,16 @@ __global__ void v44_quant_bf16_to_fp8_row_kernel(
             for (int j = 0; j < 4; ++j) {
                 float2 f = __bfloat1622float2(b[j]);
                 v1[j * 2 + 0] = f.x; v1[j * 2 + 1] = f.y;
+                amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+            }
+        }
+        if (tid + 512 < K8) {
+            uint4 u = __ldcs(x_row + tid + 512);
+            const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&u);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(b[j]);
+                v2[j * 2 + 0] = f.x; v2[j * 2 + 1] = f.y;
                 amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
             }
         }
@@ -187,6 +198,12 @@ __global__ void v44_quant_bf16_to_fp8_row_kernel(
             #pragma unroll
             for (int j = 0; j < 8; ++j) q[j] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v1[j] * inv_sc, __NV_SATFINITE, __NV_E4M3));
             o_row[tid + 256] = *reinterpret_cast<const uint2*>(q);
+        }
+        if (tid + 512 < K8) {
+            uint8_t q[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) q[j] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v2[j] * inv_sc, __NV_SATFINITE, __NV_E4M3));
+            o_row[tid + 512] = *reinterpret_cast<const uint2*>(q);
         }
         return;
     }

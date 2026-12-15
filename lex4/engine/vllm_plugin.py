@@ -28,11 +28,12 @@ from ._env import env_get, env_opt
 
 
 def _extract_trunk_layer_index(prefix: str) -> int | None:
-    """Extract trunk decoder layer index from a vLLM module prefix, excluding MTP draft layers."""
+    """Extract trunk decoder layer index from a vLLM module prefix, excluding MTP/DSpark draft layers."""
     if not prefix:
         return None
-    if prefix.startswith("mtp.") or ".mtp." in prefix:
-        return None
+    for tag in ("mtp.", ".mtp.", "dspark.", ".dspark.", "draft.", ".draft."):
+        if prefix.startswith(tag) or tag in prefix:
+            return None
     m = re.search(r"(?:^|\.)layers\.(\d+)\.", prefix)
     return int(m.group(1)) if m else None
 
@@ -311,7 +312,8 @@ def _wrap_router_for_pager(router, rt_layer, global_pager) -> None:
 
     orig_select = router.select_experts
     scoring_func = str(getattr(router, "scoring_func", "softmax") or "softmax")
-    bias = getattr(router, "e_score_correction_bias", None)
+    _raw_bias = getattr(router, "e_score_correction_bias", None)
+    bias = _raw_bias.detach() if isinstance(_raw_bias, torch.Tensor) else None
     renormalize = bool(getattr(router, "renormalize", True))
     scale = float(getattr(router, "routed_scaling_factor", 1.0))
     n_group = int(getattr(router, "num_expert_group", 0) or 0)
@@ -686,7 +688,10 @@ def _build_classes():
             _STATE["total_bytes"] += int(l_entry.get("total_bytes", 0)) // tp
             total_l = len(manifest["layers"])
             if _STATE["loaded_layers"] == total_l:
-                set_model_layer_topology(last_moe_layer=_STATE["last_layer"])
+                _tcfg = getattr(get_current_vllm_config().model_config, "hf_text_config", None)
+                _dspark_taps = getattr(_tcfg, "dspark_target_layer_ids", None)
+                _aux_taps = tuple(int(x) for x in _dspark_taps) if _dspark_taps else None
+                set_model_layer_topology(last_moe_layer=_STATE["last_layer"], aux_tap_layers=_aux_taps)
                 release_pinned_staging()
             _trim_host_memory(empty_cuda=(_STATE["loaded_layers"] == total_l))
             if _STATE["loaded_layers"] == total_l:
@@ -1439,7 +1444,14 @@ def register():
         patched.append("RoutedExperts._get_quant_method")
 
     # 2) Legacy QuantizationConfig hooks (full backward compatibility for older vLLM builds)
-    for cfg_cls in (modelopt.ModelOptMixedPrecisionConfig, fp8.Fp8Config):
+    legacy_cfg_classes: list[Any] = [modelopt.ModelOptMixedPrecisionConfig, fp8.Fp8Config]
+    try:
+        from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config
+
+        legacy_cfg_classes.append(DeepseekV4FP8Config)
+    except Exception:
+        pass
+    for cfg_cls in legacy_cfg_classes:
         if getattr(cfg_cls, "_lexicon_v4", False):
             continue
         orig = cfg_cls.get_quant_method
@@ -1455,8 +1467,10 @@ def register():
         cfg_cls._lexicon_v4 = True
         patched.append(cfg_cls.__name__)
 
+    from .engram_pager import install_engram_disk_hook
     from .ple_quant import install_ple_quant_hook
 
+    install_engram_disk_hook()
     install_ple_quant_hook()
     if patched:
         print(f"[lexicon_v4] universal plugin registered on {patched} (auto-detects lex4-manifest.json)", flush=True)
