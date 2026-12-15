@@ -547,8 +547,8 @@ except OSError:
 # Module-level shared 12-slot rolling pinned staging + QD=4 worker pool for synchronous prefill/exact
 # waves (~150 MiB total across ALL 42 layers -> continuous QD=4 O_DIRECT streaming across multi-expert
 # waves with zero mini-batch GPU-sync stalls: 6.66 -> 9.10 GB/s, +37% faster exact decode!).
-_SYNC_WAVE_SLOTS = 12
-_SYNC_WAVE_QD = 4
+_SYNC_WAVE_SLOTS = int(os.environ.get("LEX4_WAVE_SLOTS") or "16")
+_SYNC_WAVE_QD = int(os.environ.get("LEX4_WAVE_QD") or "6")
 _SYNC_WAVE_STAGE: dict[str, Any] = {
     "size": 0,
     "bufs": None,

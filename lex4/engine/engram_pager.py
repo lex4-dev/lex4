@@ -325,7 +325,7 @@ def install_engram_disk_hook() -> bool:
         def _ensure_staging(self, n_rows: int, device: torch.device) -> tuple[torch.Tensor, np.ndarray, torch.Tensor]:
             if self._pin_u8 is None or int(self._pin_u8.shape[0]) < n_rows:
                 cap = max(n_rows, 4096)
-                self._pin_u8 = torch.empty((cap, self.store.row_bytes), dtype=torch.uint8, pin_memory=True)
+                self._pin_u8 = torch.empty((cap, self.store.row_bytes), dtype=torch.uint8, device="cpu", pin_memory=True)
                 self._pin_np = self._pin_u8.numpy()
                 self._dev_u8 = torch.empty((cap, self.store.row_bytes), dtype=torch.uint8, device=device)
             return self._pin_u8[:n_rows], self._pin_np[:n_rows], self._dev_u8[:n_rows]
@@ -409,6 +409,9 @@ def install_engram_disk_hook() -> bool:
     def _patched_start_prefetch(self, hash_ids: torch.Tensor, rows: torch.Tensor) -> None:
         if not getattr(self, "_lex4_disk_engram", False):
             return _orig_start_prefetch(self, hash_ids, rows)
+        if torch.cuda.is_current_stream_capturing():
+            self._lex4_engram_pending = None
+            return
         T = int(hash_ids.shape[0])
         if T == 0:
             self._lex4_engram_pending = None
@@ -425,6 +428,8 @@ def install_engram_disk_hook() -> bool:
     def _patched_finish_prefetch(self, event: torch.cuda.Event) -> None:
         if not getattr(self, "_lex4_disk_engram", False):
             return _orig_finish_prefetch(self, event)
+        if torch.cuda.is_current_stream_capturing():
+            return
         pending = getattr(self, "_lex4_engram_pending", None)
         if pending is None:
             return

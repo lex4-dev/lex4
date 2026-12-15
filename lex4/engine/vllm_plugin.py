@@ -322,7 +322,7 @@ def _wrap_router_for_pager(router, rt_layer, global_pager) -> None:
     top_k = int(getattr(router, "top_k", rt_layer.top_k))
     lp = rt_layer.pager
     assert lp is not None
-    miss_thr = float(os.environ.get("LEXICON_V4_DECODE_MISS_THR", "0.15"))
+    miss_thr = float(env_get("LEX4_DECODE_MISS_THR", "LEXICON_V4_DECODE_MISS_THR", "0.15"))
     dev = rt_layer.device
     c0 = torch.tensor(0, dtype=torch.int32, device=dev)
     c1 = torch.tensor(1, dtype=torch.int32, device=dev)
@@ -729,6 +729,24 @@ def _build_classes():
                             return res
 
                         _mgr_model.run_fullgraph = _v4_pager_run_fullgraph
+                        if hasattr(_mgr_model, "run_pw_graph"):
+                            _orig_run_pw = _mgr_model.run_pw_graph
+
+                            def _v4_pager_run_pw_graph(self_mgr, *a, **kw):
+                                pg = _STATE.get("pager")
+                                active = (
+                                    pg is not None
+                                    and getattr(self_mgr, "_graphs_captured", False)
+                                    and not torch.cuda.is_current_stream_capturing()
+                                )
+                                if active:
+                                    pg.commit_ready_before_graph()
+                                res = _orig_run_pw(self_mgr, *a, **kw)
+                                if active:
+                                    pg.post_step_harvest()
+                                return res
+
+                            _mgr_model.run_pw_graph = _v4_pager_run_pw_graph
                         _STATE["pager_hooked"] = True
                     _install_live_mode_hooks(pager)
                     pager.maybe_write_stats_file(force=True)
@@ -1173,6 +1191,7 @@ def _install_decode_qlen_capture_hook() -> None:
         captured_freeride: list[tuple[int, int]] = []
         keep_k = int(os.environ.get("LEX4_FREE_RIDE_KEEP_K", "0") or "0")
         ee_tau = float(os.environ.get("LEX4_EARLY_EXIT_TAU", "0") or "0")
+        pw_qlen = int(os.environ.get("LEX4_FREE_RIDE_PIECEWISE_QLEN", "0") or "0")
 
         def _wrapped_create(desc, warmup):
             is_full_spec = (
@@ -1180,13 +1199,18 @@ def _install_decode_qlen_capture_hook() -> None:
                 and desc.uniform_token_count is not None
                 and int(desc.uniform_token_count) >= 2
             )
-            qlen = int(desc.uniform_token_count) if is_full_spec else 1
-            if is_full_spec and not warmup and (keep_k > 0 or ee_tau > 0.0):
+            is_pw_spec = (
+                pw_qlen >= 2
+                and desc.cg_mode == CUDAGraphMode.PIECEWISE
+                and int(desc.num_tokens) == pw_qlen
+            )
+            qlen = int(desc.uniform_token_count) if is_full_spec else (pw_qlen if is_pw_spec else 1)
+            if (is_full_spec or is_pw_spec) and not warmup and (keep_k > 0 or ee_tau > 0.0):
                 captured_freeride.append((int(desc.num_tokens), qlen))
             fn = create_forward_fn(desc, warmup)
 
             def _wrapped_fwd(cg_mode):
-                prev = set_active_decode_qlen(qlen if is_full_spec else 1)
+                prev = set_active_decode_qlen(qlen if (is_full_spec or is_pw_spec) else 1)
                 try:
                     return fn(cg_mode)
                 finally:
