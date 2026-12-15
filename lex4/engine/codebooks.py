@@ -1459,7 +1459,6 @@ def ldlq_quantize_trellis_v3(
     ext = get_viterbi_l14_v3_ext()
 
     W_orig = W.float().contiguous()
-    Wf = W_orig.clone()
     rms = W_orig.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
     rms = rms.to(torch.float16).to(torch.float32)
 
@@ -1467,20 +1466,34 @@ def ldlq_quantize_trellis_v3(
     p0_soa = torch.empty((K128, b_step, M), device=dev, dtype=torch.int64)
     s_shift = 16384 >> b_step
     back_bytes = 512 if b_step == 4 else (s_shift if b_step <= 8 else s_shift * 2)
-    back_buf = _get_viterbi_back_buf(M * 64 * back_bytes, dev)
 
-    for tile in range(K128 - 1, -1, -1):
-        j0 = tile * 128
-        j1 = j0 + 128
-        X_in = (Wf[:, j0:j1] / rms).reshape(M, 64, 2).contiguous()
-        q_raw, words_bw = ext.viterbi_l14_v3_pack_cuda(X_in, g_f32, back_buf, b_step, beta_use)
-        q_raw = q_raw.reshape(M, 128)
-        Q_raw[:, j0:j1] = q_raw
-        p0_soa[tile] = words_bw.t().contiguous()
-        if L_unit_cached is not None and j0 > 0:
-            q_blk = q_raw * (rms * beta_use)
-            err_true = W_orig[:, j0:j1] - q_blk
-            Wf[:, :j0].addmm_(err_true, L_unit_cached[j0:j1, :j0])
+    if L_unit_cached is None:
+        # Data-free mode: all K128 tiles are independent -> batch up to 4 tiles per launch!
+        t_chunk = min(K128, 4)
+        back_buf = _get_viterbi_back_buf(t_chunk * M * 64 * back_bytes, dev)
+        X_norm = (W_orig / rms).reshape(M, K128, 64, 2)
+        for t0 in range(0, K128, t_chunk):
+            t1 = min(K128, t0 + t_chunk)
+            nt = t1 - t0
+            X_in = X_norm[:, t0:t1].permute(1, 0, 2, 3).reshape(nt * M, 64, 2).contiguous()
+            q_raw, words_bw = ext.viterbi_l14_v3_pack_cuda(X_in, g_f32, back_buf, b_step, beta_use)
+            Q_raw[:, t0 * 128 : t1 * 128] = q_raw.reshape(nt, M, 128).permute(1, 0, 2).reshape(M, nt * 128)
+            p0_soa[t0:t1] = words_bw.reshape(nt, M, b_step).permute(0, 2, 1).contiguous()
+    else:
+        Wf = W_orig.clone()
+        back_buf = _get_viterbi_back_buf(M * 64 * back_bytes, dev)
+        for tile in range(K128 - 1, -1, -1):
+            j0 = tile * 128
+            j1 = j0 + 128
+            X_in = (Wf[:, j0:j1] / rms).reshape(M, 64, 2).contiguous()
+            q_raw, words_bw = ext.viterbi_l14_v3_pack_cuda(X_in, g_f32, back_buf, b_step, beta_use)
+            q_raw = q_raw.reshape(M, 128)
+            Q_raw[:, j0:j1] = q_raw
+            p0_soa[tile] = words_bw.t().contiguous()
+            if j0 > 0:
+                q_blk = q_raw * (rms * beta_use)
+                err_true = W_orig[:, j0:j1] - q_blk
+                Wf[:, :j0].addmm_(err_true, L_unit_cached[j0:j1, :j0])
 
     if refit_H is not None:
         Q, c_refit = refit_g128_scales(

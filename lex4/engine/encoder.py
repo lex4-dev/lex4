@@ -192,8 +192,8 @@ def dequant_mxfp4_block32(w_raw: torch.Tensor, scale: torch.Tensor) -> torch.Ten
     u8 = w_raw.view(torch.uint8)
     out_dim, half_in = int(u8.shape[0]), int(u8.shape[1])
     in_dim = half_in * 2
-    low = (u8 & 0x0F).to(torch.int64)
-    high = ((u8 >> 4) & 0x0F).to(torch.int64)
+    low = (u8 & 0x0F).to(torch.int32)
+    high = ((u8 >> 4) & 0x0F).to(torch.int32)
     vals = torch.stack((lut[low], lut[high]), dim=-1).reshape(out_dim, in_dim // 32, 32)
     sc = _ue8m0_to_float32(scale).reshape(out_dim, in_dim // 32, 1)
     return (vals * sc).reshape(out_dim, in_dim).to(torch.bfloat16)
@@ -424,6 +424,51 @@ class UniversalMoESource:
                 f"gate={int(got_gate.sum())}/{E}, up={int(got_up.sum())}/{E}, down={int(got_down.sum())}/{E}"
             )
         return gate_w, up_w, down_w
+
+    @torch.no_grad()
+    def try_load_layer_raw_mxfp4(self, layer: int) -> dict[str, Any] | None:
+        """Fast CPU-only loader for compact MXFP4 expert shards (avoids 27 GB GPU->CPU->GPU roundtrip!).
+
+        Returns raw packed uint8 weights + uint8/e8m0 scales (`~7 GB/layer`, loads in ~2s instead of 124s!),
+        or `None` if the layer is not in per-expert MXFP4 `.weight` + `.scale` format.
+        """
+        E, H, I = self.spec.num_experts, self.spec.hidden_size, self.spec.intermediate_size
+        pref = f"{self.layer_prefix}{layer}{self.experts_subpath}"
+        gw: list[torch.Tensor | None] = [None] * E
+        gs: list[torch.Tensor | None] = [None] * E
+        uw: list[torch.Tensor | None] = [None] * E
+        us: list[torch.Tensor | None] = [None] * E
+        dw: list[torch.Tensor | None] = [None] * E
+        ds: list[torch.Tensor | None] = [None] * E
+        for f in self.layer_shards[layer]:
+            with safe_open(f, framework="pt", device="cpu") as sf:
+                keys = set(sf.keys())
+                for k in sorted(keys):
+                    if not k.startswith(pref) or not k.endswith(".weight"):
+                        continue
+                    rem = k[len(pref):]
+                    parts = rem.split(".")
+                    if len(parts) < 2 or not parts[0].isdigit():
+                        return None
+                    sc_k = k[:-7] + ".scale"
+                    if sc_k not in keys:
+                        return None
+                    e, proj = int(parts[0]), parts[1]
+                    t = sf.get_tensor(k)
+                    sc = sf.get_tensor(sc_k)
+                    if t.ndim != 2 or t.dtype == torch.float8_e4m3fn or int(t.shape[1]) != int(sc.shape[1]) * 16:
+                        return None
+                    if proj in ("gate_proj", "w1"):
+                        gw[e], gs[e] = t, sc
+                    elif proj in ("up_proj", "w3"):
+                        uw[e], us[e] = t, sc
+                    elif proj in ("down_proj", "w2"):
+                        dw[e], ds[e] = t, sc
+                    else:
+                        return None
+        if any(x is None for x in gw) or any(x is None for x in uw) or any(x is None for x in dw):
+            return None
+        return {"gw": gw, "gs": gs, "uw": uw, "us": us, "dw": dw, "ds": ds}
 
 
 def route_tokens(logits: torch.Tensor, bias: torch.Tensor | None, spec: MoEModelSpec):
@@ -1371,120 +1416,160 @@ def run_stage2_encode_datafree(
         f"[Stage2-DataFree] codec={codec} | {len(target_layers)} layers x {E} experts (H={H}, I={I}) -> {out_dir}",
         flush=True,
     )
-    t_all = time.perf_counter()
-    for li, L in enumerate(target_layers):
-        fname = f"lex4-layer-{L:05d}.lex4"
-        fpath = out_dir / fname
-        if fpath.exists() and str(L) in manifest["layers"]:
-            print(f"[Stage2-DataFree] L{L:02d} ({li+1:2d}/{len(target_layers)}): {fname} exists -> skip", flush=True)
-            continue
+    from concurrent.futures import ThreadPoolExecutor
 
-        tL = time.perf_counter()
-        l_alloc = alloc["layers"][str(L)]
-        tier_fc1 = [int(t) for t in l_alloc["tier_fc1"]]
-        tier_fc2 = [int(t) for t in l_alloc["tier_fc2"]]
+    todo_layers = [
+        L for L in target_layers
+        if not ((out_dir / f"lex4-layer-{L:05d}.lex4").exists() and str(L) in manifest["layers"])
+    ]
+    for L in target_layers:
+        if L not in todo_layers:
+            print(f"[Stage2-DataFree] L{L:02d}: lex4-layer-{L:05d}.lex4 exists -> skip", flush=True)
 
-        gate_w, up_w, down_w = src.load_layer_weights(L, dev)
-        s_in, s_mid = make_layer_signs(L, H, I, dev)
+    def _load_one_layer(L_id: int):
+        raw = src.try_load_layer_raw_mxfp4(L_id)
+        if raw is not None:
+            return ("mxfp4", raw)
+        return ("bf16", src.load_layer_weights(L_id, dev))
 
-        # Build a small synthetic reference batch before freeing BF16 weights
-        ref_tuple = None
-        if verify_tokens > 0:
-            gen = torch.Generator(device=dev).manual_seed(202600 + L)
-            xv = torch.randn((verify_tokens, H), generator=gen, device=dev, dtype=torch.bfloat16)
-            idsv = torch.randint(0, E, (verify_tokens, spec.top_k), generator=gen, device=dev, dtype=torch.int32)
-            wv = torch.full((verify_tokens, spec.top_k), spec.routed_scaling_factor / spec.top_k, device=dev, dtype=torch.float32)
-            y_ref = torch.zeros((verify_tokens, H), device=dev, dtype=torch.float32)
-            lim = float(spec.swiglu_limit or 0.0)
-            for ti in range(verify_tokens):
-                x1 = xv[ti:ti+1].float()
-                for ki in range(spec.top_k):
-                    ei = int(idsv[ti, ki].item())
-                    g = x1 @ gate_w[ei].to(dev, dtype=torch.float32).t()
-                    u = x1 @ up_w[ei].to(dev, dtype=torch.float32).t()
-                    if lim > 0.0:
-                        g = g.clamp(max=lim)
-                        u = u.clamp(min=-lim, max=lim)
-                    mid = F.silu(g) * u
-                    y_ref[ti:ti+1] += wv[ti, ki] * (mid @ down_w[ei].to(dev, dtype=torch.float32).t())
-            ref_tuple = (xv, idsv, wv, y_ref)
-
-        expert_blobs: list[tuple[int, int, bytes]] = []
-        for e in range(E):
-            t1, t2 = tier_fc1[e], tier_fc2[e]
-            W_fc1 = torch.cat([gate_w[e].to(dev, dtype=torch.float32), up_w[e].to(dev, dtype=torch.float32)], dim=0)
-            W_fc1_r = apply_rht128(W_fc1, H128, s_in)
-            if is_v3:
-                _, p0_1, sc1 = ldlq_quantize_trellis_v3(W_fc1_r, t1, g_f32)
-            else:
-                _, p0_1, sc1 = ldlq_quantize_trellis_l14(W_fc1_r, t1, g_f32)
-            b1 = serialize_matrix_payload(fc1_n, H, t1, p0_1.cpu().numpy(), None, None, sc1.cpu().numpy(), group_size=0, scale_bytes=2, codec=codec)
-
-            W_fc2 = down_w[e].to(dev, dtype=torch.float32)
-            W_fc2_r = apply_rht128(W_fc2, H128, s_mid)
-            if is_v3:
-                _, p0_2, sc2 = ldlq_quantize_trellis_v3(W_fc2_r, t2, g_f32)
-            else:
-                _, p0_2, sc2 = ldlq_quantize_trellis_l14(W_fc2_r, t2, g_f32)
-            b2 = serialize_matrix_payload(H, I, t2, p0_2.cpu().numpy(), None, None, sc2.cpu().numpy(), group_size=0, scale_bytes=2, codec=codec)
-            expert_blobs.append((t1, t2, b1 + b2))
-
-        del gate_w, up_w, down_w
-        torch.cuda.empty_cache()
-
-        info = write_v4_layer(
-            str(fpath),
-            model_arch=spec.model_arch,
-            layer_index=L,
-            hidden_size=H,
-            intermediate_size=I,
-            num_experts=E,
-            top_k=spec.top_k,
-            activation=spec.activation,
-            swiglu_limit=spec.swiglu_limit,
-            gated=spec.gated,
-            group_size=0,
-            scale_dtype="float16",
-            s_in=s_in.cpu().numpy().astype(np.int8),
-            s_mid=s_mid.cpu().numpy().astype(np.int8),
-            codebooks_blob=cbs_blob,
-            expert_blobs=expert_blobs,
-            codec=codec,
+    def _get_expert_f32(payload_kind: str, payload_obj, ei: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if payload_kind == "mxfp4":
+            wg = dequant_mxfp4_block32(payload_obj["gw"][ei].to(dev, non_blocking=True), payload_obj["gs"][ei].to(dev, non_blocking=True)).float()
+            wu = dequant_mxfp4_block32(payload_obj["uw"][ei].to(dev, non_blocking=True), payload_obj["us"][ei].to(dev, non_blocking=True)).float()
+            wd = dequant_mxfp4_block32(payload_obj["dw"][ei].to(dev, non_blocking=True), payload_obj["ds"][ei].to(dev, non_blocking=True)).float()
+            return wg, wu, wd
+        gate_w, up_w, down_w = payload_obj
+        return (
+            gate_w[ei].to(dev, dtype=torch.float32),
+            up_w[ei].to(dev, dtype=torch.float32),
+            down_w[ei].to(dev, dtype=torch.float32),
         )
 
-        eval_metrics = None
-        if ref_tuple is not None:
-            xv, idsv, wv, y_ref = ref_tuple
-            rt_layer = LexiconV4MoELayer.from_file(fpath, dev, tp_size=1, tp_rank=0)
-            y_rt = torch.empty_like(xv)
-            rt_layer.forward(xv, idsv, wv, y_rt, ws_eval)
-            torch.cuda.synchronize(dev)
-            diff = y_rt.float() - y_ref
-            mse = diff.pow(2).mean().item()
-            sig = y_ref.pow(2).mean().item()
-            snr = 10.0 * math.log10(max(sig, 1e-12) / max(mse, 1e-12))
-            cos = F.cosine_similarity(y_rt.float(), y_ref, dim=-1).mean().item()
-            eval_metrics = {"rt_snr_db": round(snr, 2), "rt_cos": round(cos, 5)}
-            del rt_layer, ref_tuple
+    t_all = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+        next_fut = prefetch_pool.submit(_load_one_layer, todo_layers[0]) if todo_layers else None
+        for li, L in enumerate(todo_layers):
+            fname = f"lex4-layer-{L:05d}.lex4"
+            fpath = out_dir / fname
+            tL = time.perf_counter()
+            l_alloc = alloc["layers"][str(L)]
+            tier_fc1 = [int(t) for t in l_alloc["tier_fc1"]]
+            tier_fc2 = [int(t) for t in l_alloc["tier_fc2"]]
+
+            assert next_fut is not None
+            payload_kind, payload_obj = next_fut.result()
+            if li + 1 < len(todo_layers):
+                next_fut = prefetch_pool.submit(_load_one_layer, todo_layers[li + 1])
+            else:
+                next_fut = None
+
+            s_in, s_mid = make_layer_signs(L, H, I, dev)
+
+            # Build a small synthetic reference batch before freeing layer weights
+            ref_tuple = None
+            if verify_tokens > 0:
+                gen = torch.Generator(device=dev).manual_seed(202600 + L)
+                xv = torch.randn((verify_tokens, H), generator=gen, device=dev, dtype=torch.bfloat16)
+                idsv = torch.randint(0, E, (verify_tokens, spec.top_k), generator=gen, device=dev, dtype=torch.int32)
+                wv = torch.full((verify_tokens, spec.top_k), spec.routed_scaling_factor / spec.top_k, device=dev, dtype=torch.float32)
+                y_ref = torch.zeros((verify_tokens, H), device=dev, dtype=torch.float32)
+                lim = float(spec.swiglu_limit or 0.0)
+                uniq_e = sorted({int(x) for x in idsv.reshape(-1).tolist()})
+                e_cache = {ei: _get_expert_f32(payload_kind, payload_obj, ei) for ei in uniq_e}
+                for ti in range(verify_tokens):
+                    x1 = xv[ti:ti+1].float()
+                    for ki in range(spec.top_k):
+                        ei = int(idsv[ti, ki].item())
+                        wg_e, wu_e, wd_e = e_cache[ei]
+                        g = x1 @ wg_e.t()
+                        u = x1 @ wu_e.t()
+                        if lim > 0.0:
+                            g = g.clamp(max=lim)
+                            u = u.clamp(min=-lim, max=lim)
+                        mid = F.silu(g) * u
+                        y_ref[ti:ti+1] += wv[ti, ki] * (mid @ wd_e.t())
+                del e_cache
+                ref_tuple = (xv, idsv, wv, y_ref)
+
+            expert_blobs: list[tuple[int, int, bytes]] = []
+            for e in range(E):
+                t1, t2 = tier_fc1[e], tier_fc2[e]
+                wg_e, wu_e, wd_e = _get_expert_f32(payload_kind, payload_obj, e)
+                W_fc1 = torch.cat([wg_e, wu_e], dim=0)
+                del wg_e, wu_e
+                W_fc1_r = apply_rht128(W_fc1, H128, s_in)
+                del W_fc1
+                if is_v3:
+                    _, p0_1, sc1 = ldlq_quantize_trellis_v3(W_fc1_r, t1, g_f32)
+                else:
+                    _, p0_1, sc1 = ldlq_quantize_trellis_l14(W_fc1_r, t1, g_f32)
+                b1 = serialize_matrix_payload(fc1_n, H, t1, p0_1.cpu().numpy(), None, None, sc1.cpu().numpy(), group_size=0, scale_bytes=2, codec=codec)
+
+                W_fc2_r = apply_rht128(wd_e, H128, s_mid)
+                del wd_e
+                if is_v3:
+                    _, p0_2, sc2 = ldlq_quantize_trellis_v3(W_fc2_r, t2, g_f32)
+                else:
+                    _, p0_2, sc2 = ldlq_quantize_trellis_l14(W_fc2_r, t2, g_f32)
+                b2 = serialize_matrix_payload(H, I, t2, p0_2.cpu().numpy(), None, None, sc2.cpu().numpy(), group_size=0, scale_bytes=2, codec=codec)
+                expert_blobs.append((t1, t2, b1 + b2))
+
+            del payload_obj
             torch.cuda.empty_cache()
 
-        dt = time.perf_counter() - tL
-        manifest["layers"][str(L)] = {
-            "file": fname,
-            "total_bytes": info["total_bytes"],
-            "eff_bpw": l_alloc["eff_bpw"],
-            "eval_runtime": eval_metrics,
-            "encode_s": round(dt, 1),
-        }
-        tmp_m = manifest_path.with_suffix(".json.tmp")
-        tmp_m.write_text(json.dumps(manifest, indent=2))
-        os.replace(tmp_m, manifest_path)
-        ev_s = f" | GPU-RT SNR={eval_metrics['rt_snr_db']:.2f}dB Cos={eval_metrics['rt_cos']:.5f}" if eval_metrics else ""
-        print(
-            f"[Stage2-DataFree] L{L:02d} ({li+1:2d}/{len(target_layers)}): {dt:5.1f}s | "
-            f"{info['total_bytes']/1e9:.2f} GB ({l_alloc['eff_bpw']:.3f} bpw){ev_s}",
-            flush=True,
-        )
+            info = write_v4_layer(
+                str(fpath),
+                model_arch=spec.model_arch,
+                layer_index=L,
+                hidden_size=H,
+                intermediate_size=I,
+                num_experts=E,
+                top_k=spec.top_k,
+                activation=spec.activation,
+                swiglu_limit=spec.swiglu_limit,
+                gated=spec.gated,
+                group_size=0,
+                scale_dtype="float16",
+                s_in=s_in.cpu().numpy().astype(np.int8),
+                s_mid=s_mid.cpu().numpy().astype(np.int8),
+                codebooks_blob=cbs_blob,
+                expert_blobs=expert_blobs,
+                codec=codec,
+            )
+
+            eval_metrics = None
+            if ref_tuple is not None:
+                xv, idsv, wv, y_ref = ref_tuple
+                rt_layer = LexiconV4MoELayer.from_file(fpath, dev, tp_size=1, tp_rank=0)
+                y_rt = torch.empty_like(xv)
+                rt_layer.forward(xv, idsv, wv, y_rt, ws_eval)
+                torch.cuda.synchronize(dev)
+                diff = y_rt.float() - y_ref
+                mse = diff.pow(2).mean().item()
+                sig = y_ref.pow(2).mean().item()
+                snr = 10.0 * math.log10(max(sig, 1e-12) / max(mse, 1e-12))
+                cos = F.cosine_similarity(y_rt.float(), y_ref, dim=-1).mean().item()
+                eval_metrics = {"rt_snr_db": round(snr, 2), "rt_cos": round(cos, 5)}
+                del rt_layer, ref_tuple
+                torch.cuda.empty_cache()
+
+            dt = time.perf_counter() - tL
+            manifest["layers"][str(L)] = {
+                "file": fname,
+                "total_bytes": info["total_bytes"],
+                "eff_bpw": l_alloc["eff_bpw"],
+                "eval_runtime": eval_metrics,
+                "encode_s": round(dt, 1),
+            }
+            tmp_m = manifest_path.with_suffix(".json.tmp")
+            tmp_m.write_text(json.dumps(manifest, indent=2))
+            os.replace(tmp_m, manifest_path)
+            ev_s = f" | GPU-RT SNR={eval_metrics['rt_snr_db']:.2f}dB Cos={eval_metrics['rt_cos']:.5f}" if eval_metrics else ""
+            print(
+                f"[Stage2-DataFree] L{L:02d} ({li+1:2d}/{len(todo_layers)}): {dt:5.1f}s | "
+                f"{info['total_bytes']/1e9:.2f} GB ({l_alloc['eff_bpw']:.3f} bpw){ev_s}",
+                flush=True,
+            )
 
     total_gb = sum(v["total_bytes"] for v in manifest["layers"].values()) / 1e9
     print(
