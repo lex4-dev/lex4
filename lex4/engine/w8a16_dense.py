@@ -128,7 +128,7 @@ def _get_i8_sum16_buf(m_pad: int, K16: int, device: torch.device) -> torch.Tenso
 def _get_lmhead_2stage_bufs(
     M: int, V: int, k_rescore: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    n_cands = ((V + 255) // 256) * 4
+    n_cands = ((V + 255) // 256) * 8
     m_cap = max(16, M)
     k_cap = max(256, k_rescore)
     sbuf = _W8_STATE["lm2_sum_buf"]
@@ -768,8 +768,8 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
     w4a8_qmode = (env_get("LEX4_W4A8_MODE", "LEXICON_W4A8_MODE", "asym16") or "asym16").strip().lower()
     lmhead_2stage = env_get("LEX4_LMHEAD_2STAGE", "LEXICON_LMHEAD_2STAGE", "0") == "1"
     lm2_max_m = int(env_get("LEX4_LMHEAD_2STAGE_MAX_M", "LEXICON_LMHEAD_2STAGE_MAX_M", "16"))
-    lm2_k_rescore = int(env_get("LEX4_LMHEAD_2STAGE_K", "LEXICON_LMHEAD_2STAGE_K", "160"))
-    lm2_margin = float(env_get("LEX4_LMHEAD_2STAGE_MARGIN", "LEXICON_LMHEAD_2STAGE_MARGIN", "4.0"))
+    lm2_k_rescore = int(env_get("LEX4_LMHEAD_2STAGE_K", "LEXICON_LMHEAD_2STAGE_K", "256"))
+    lm2_margin = float(env_get("LEX4_LMHEAD_2STAGE_MARGIN", "LEXICON_LMHEAD_2STAGE_MARGIN", "0.0"))
     qkv_nvfp4_mode = (env_get("LEX4_PREFILL_QKV_NVFP4", "LEXICON_PREFILL_QKV_NVFP4", "0") or "0").strip().lower()
     qkv_nvfp4_prefill = qkv_nvfp4_mode not in ("0", "false", "off", "none", "")
 
@@ -878,9 +878,22 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
                 old_b += ob
                 new_b += nb
 
-    if draft_model is not None and enable_draft:
+    if draft_model is not None and (enable_draft or enable_lmhead):
         for name, mod in draft_model.named_modules():
-            if not isinstance(mod, LinearBase):
+            if isinstance(mod, ParallelLMHead) and name.endswith("markov_w2"):
+                if not getattr(mod, "_retain_weight_for_gather", False):
+                    ob, nb = _convert_module_to_i8(
+                        mod,
+                        i8_head_method,
+                        add_q4_decode=False,
+                        add_q2_screen=False,
+                    )
+                    if ob > 0:
+                        n_draft += 1
+                        old_b += ob
+                        new_b += nb
+                continue
+            if not enable_draft or not isinstance(mod, LinearBase):
                 continue
             if not _should_quantize_draft_linear(name):
                 continue

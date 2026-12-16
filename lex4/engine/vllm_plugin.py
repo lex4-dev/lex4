@@ -280,9 +280,10 @@ def _install_opt_in_routing_logger(log_dir: str) -> None:
     out_root = Path(log_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     active_file = out_root / "ACTIVE"
+    save_acts = (env_get("LEX4_LOG_ACTIVATIONS", "LEXICON_V4_LOG_ACTIVATIONS", "0") or "0") == "1"
     first_l = _STATE["first_layer"]
     last_l = _STATE["last_layer"]
-    log_state: dict[str, Any] = {"sid": None, "chunk": 0, "buf": {}}
+    log_state: dict[str, Any] = {"sid": None, "chunk": 0, "buf": {}, "split": "calib"}
 
     # Dump per-layer router biases & metadata once
     meta: dict[str, Any] = {"layers": {}}
@@ -310,29 +311,55 @@ def _install_opt_in_routing_logger(log_dir: str) -> None:
                 if not torch.cuda.is_current_stream_capturing():
                     if li == first_l:
                         if active_file.exists():
-                            sid = active_file.read_text().strip()
-                            if sid != log_state["sid"]:
+                            raw_s = active_file.read_text().strip()
+                            if "/" in raw_s:
+                                sp, sid = raw_s.split("/", 1)
+                            else:
+                                sp, sid = "calib", raw_s
+                            if sid != log_state["sid"] or sp != log_state["split"]:
                                 log_state["sid"] = sid
+                                log_state["split"] = sp
                                 log_state["chunk"] = 0
                             log_state["buf"] = {}
                         else:
                             log_state["sid"] = None
                     sid = log_state["sid"]
                     if sid:
-                        log_state["buf"][li] = router_logits.detach().to(torch.float16).cpu()
-                        if li == last_l and log_state["buf"]:
+                        if save_acts:
+                            sp_dir = out_root / log_state["split"]
+                            sp_dir.mkdir(parents=True, exist_ok=True)
                             c_idx = log_state["chunk"]
-                            tmp_p = out_root / f"{sid}.c{c_idx}.pt.tmp"
-                            fin_p = out_root / f"{sid}.c{c_idx}.pt"
-                            torch.save(log_state["buf"], tmp_p)
-                            tmp_p.rename(fin_p)
-                            log_state["chunk"] = c_idx + 1
-                            log_state["buf"] = {}
+                            p_tmp = sp_dir / f"L{li:02d}_{sid}_c{c_idx}.pt.tmp"
+                            p_fin = sp_dir / f"L{li:02d}_{sid}_c{c_idx}.pt"
+                            torch.save(
+                                {
+                                    "x": hidden_states.detach().to(torch.bfloat16).cpu(),
+                                    "logits": router_logits.detach().to(torch.float16).cpu(),
+                                },
+                                p_tmp,
+                            )
+                            p_tmp.rename(p_fin)
+                            if li == last_l:
+                                log_state["chunk"] = c_idx + 1
+                        else:
+                            log_state["buf"][li] = router_logits.detach().to(torch.float16).cpu()
+                            if li == last_l and log_state["buf"]:
+                                c_idx = log_state["chunk"]
+                                tmp_p = out_root / f"{sid}.c{c_idx}.pt.tmp"
+                                fin_p = out_root / f"{sid}.c{c_idx}.pt"
+                                torch.save(log_state["buf"], tmp_p)
+                                tmp_p.rename(fin_p)
+                                log_state["chunk"] = c_idx + 1
+                                log_state["buf"] = {}
                 return fn(hidden_states, router_logits, *args, **kwargs)
             return _logged_select
 
         rtr.select_experts = _make_logged(orig_fn, l_idx)
-    print(f"[lexicon_v4] opt-in routing logger armed on {len(meta['layers'])} MoE layers -> {out_root}", flush=True)
+    print(
+        f"[lexicon_v4] opt-in routing logger armed on {len(meta['layers'])} MoE layers "
+        f"(save_acts={int(save_acts)}) -> {out_root}",
+        flush=True,
+    )
 
 
 def _wrap_router_for_pager(router, rt_layer, global_pager) -> None:
@@ -1363,6 +1390,12 @@ def register():
                     def _v4_dyn_gear_ufo(self_sched, scheduler_output, model_runner_output, *a, **kw):
                         res = _orig_ufo(self_sched, scheduler_output, model_runner_output, *a, **kw)
                         lut = getattr(self_sched, "dynamic_sd_lookup", None)
+                        max_spec = int(getattr(self_sched, "num_spec_tokens", 0) or 0)
+                        if lut is None and max_spec >= 2:
+                            max_bs = max(4, int(getattr(getattr(self_sched, "scheduler_config", None), "max_num_seqs", 4) or 4))
+                            high_init = min(_cfg["high"], max_spec)
+                            lut = [high_init] * (max_bs + 1)
+                            self_sched.dynamic_sd_lookup = lut
                         if lut is None or len(lut) < 2:
                             return res
                         st = getattr(self_sched, "_lex4_gear_st", None)
@@ -1379,6 +1412,16 @@ def register():
                             st["req_id"] = None
                             return res
                         only_rid = next(iter(sched_toks.keys()))
+                        # Keep `exact` mode pinned at high_d so synchronous NVMe reads amortize across 5 tokens!
+                        _req_obj = (getattr(self_sched, "requests", None) or {}).get(only_rid)
+                        _sp_obj = getattr(_req_obj, "sampling_params", None) if _req_obj is not None else None
+                        _xargs = getattr(_sp_obj, "extra_args", None) if _sp_obj is not None else None
+                        if isinstance(_xargs, dict) and (_xargs.get("lex4_mode") == "exact" or _xargs.get("lexicon_mode") == "exact"):
+                            if lut[1] != high_d:
+                                lut[1] = high_d
+                            st["steps"] = st["drafts"] = st["dtok"] = st["acc"] = st["streak"] = 0
+                            st["req_id"] = only_rid
+                            return res
                         if only_rid != st["req_id"] or getattr(scheduler_output, "scheduled_new_reqs", None):
                             lut[1] = high_d
                             st["steps"] = st["drafts"] = st["dtok"] = st["acc"] = st["streak"] = 0
@@ -1552,7 +1595,10 @@ def register():
                                 1 <= M <= 8
                                 and int(w.shape[1]) == K
                                 and (K & 7) == 0
-                                and ((N <= 512 and K >= 1024) or (N >= 4096 and K >= 512))
+                                and (
+                                    (N <= 512 and K >= 256)
+                                    or (N >= 1024 and K >= 256)
+                                )
                             ):
                                 ext = _bf16_ext_box[0]
                                 if ext is None:

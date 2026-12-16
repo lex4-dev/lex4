@@ -990,7 +990,7 @@ def run_stage1_sensitivity(
             f"probe2.5 E2E SNR: {' '.join(dom_est_snrs)} | cold<32={rec['cold_experts_lt32']}",
             flush=True,
         )
-        del gate_w, up_w, down_w, dom_batches
+        del payload_obj, dom_batches
         torch.cuda.empty_cache()
 
     print(f"[Stage1] Completed {len(target_layers)} layers in {(time.perf_counter() - t_all)/60:.1f} min.", flush=True)
@@ -1668,20 +1668,49 @@ def run_stage2_encode(
         f"bos_clip={bos_clip_mult}x down_shift={down_shift}",
         flush=True,
     )
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _load_one_layer_s2(L_id: int):
+        raw = src.try_load_layer_raw_mxfp4(L_id)
+        if raw is not None:
+            return ("mxfp4", raw)
+        return ("bf16", src.load_layer_weights(L_id, dev))
+
+    def _get_expert_bf16_s2(payload_kind: str, payload_obj, ei: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if payload_kind == "mxfp4":
+            wg = dequant_mxfp4_block32(payload_obj["gw"][ei].to(dev, non_blocking=True), payload_obj["gs"][ei].to(dev, non_blocking=True)).to(torch.bfloat16)
+            wu = dequant_mxfp4_block32(payload_obj["uw"][ei].to(dev, non_blocking=True), payload_obj["us"][ei].to(dev, non_blocking=True)).to(torch.bfloat16)
+            wd = dequant_mxfp4_block32(payload_obj["dw"][ei].to(dev, non_blocking=True), payload_obj["ds"][ei].to(dev, non_blocking=True)).to(torch.bfloat16)
+            return wg, wu, wd
+        gw, uw, dw = payload_obj
+        return gw[ei].to(dev), uw[ei].to(dev), dw[ei].to(dev)
+
+    todo_layers = [
+        L for L in target_layers
+        if not ((out_dir / f"lex4-layer-{L:05d}.lex4").exists() and str(L) in manifest["layers"])
+    ]
+    for L in target_layers:
+        if L not in todo_layers:
+            print(f"[Stage2] L{L:02d}: lex4-layer-{L:05d}.lex4 exists -> skip", flush=True)
+
     t_all = time.perf_counter()
-    for li, L in enumerate(target_layers):
+    with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+      next_fut = prefetch_pool.submit(_load_one_layer_s2, todo_layers[0]) if todo_layers else None
+      for li, L in enumerate(todo_layers):
         fname = f"lex4-layer-{L:05d}.lex4"
         fpath = out_dir / fname
-        if fpath.exists() and str(L) in manifest["layers"]:
-            print(f"[Stage2] L{L:02d} ({li+1:2d}/{len(target_layers)}): {fname} exists -> skip", flush=True)
-            continue
 
         tL = time.perf_counter()
         l_alloc = alloc["layers"][str(L)]
         tier_fc1 = [int(t) for t in l_alloc["tier_fc1"]]
         tier_fc2 = [int(t) for t in l_alloc["tier_fc2"]]
 
-        gate_w, up_w, down_w = src.load_layer_weights(L, dev)
+        assert next_fut is not None
+        payload_kind, payload_obj = next_fut.result()
+        if li + 1 < len(todo_layers):
+            next_fut = prefetch_pool.submit(_load_one_layer_s2, todo_layers[li + 1])
+        else:
+            next_fut = None
         bias = src.load_router_bias(L)
         s_in, s_mid = make_layer_signs(L, H, I, dev)
 
@@ -1700,7 +1729,7 @@ def run_stage2_encode(
             H_in_global.add_(Hd, alpha=inv_D / float(len(x_gpu)))
             dom_batches.append((x_gpu, s_t, s_w, bounds))
 
-        # Reference eval on stratified heldout tokens for EVERY domain BEFORE dropping FP16 weights!
+        # Reference eval on stratified heldout tokens for EVERY domain BEFORE dropping weights!
         heldout_refs: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         if eval_heldout_tokens > 0:
             for lbl, cpath in dom_specs:
@@ -1717,13 +1746,14 @@ def run_stage2_encode(
                         ti = torch.from_numpy(ti_np).to(dev, dtype=torch.long)
                         wt = torch.from_numpy(sv_w[bv[e]:bv[e + 1]]).to(dev, dtype=torch.float32).unsqueeze(1)
                         xe = xv_gpu.index_select(0, ti)
-                        g_r = F.linear(xe, gate_w[e].to(dev, non_blocking=True)).float()
-                        u_r = F.linear(xe, up_w[e].to(dev, non_blocking=True)).float()
+                        wg_h, wu_h, wd_h = _get_expert_bf16_s2(payload_kind, payload_obj, e)
+                        g_r = F.linear(xe, wg_h).float()
+                        u_r = F.linear(xe, wu_h).float()
                         if spec.swiglu_limit is not None and spec.swiglu_limit > 0.0:
                             g_r = g_r.clamp(max=spec.swiglu_limit)
                             u_r = u_r.clamp(min=-spec.swiglu_limit, max=spec.swiglu_limit)
                         mid_r = (F.silu(g_r) * u_r).to(torch.bfloat16)
-                        ye = F.linear(mid_r, down_w[e].to(dev, non_blocking=True)).float() * wt
+                        ye = F.linear(mid_r, wd_h).float() * wt
                         y_ref.index_add_(0, ti, ye)
                     heldout_refs[lbl] = (xv_gpu, idsv.to(dev), wv.to(dev), y_ref)
                 except FileNotFoundError:
@@ -1738,9 +1768,7 @@ def run_stage2_encode(
         for e in range(E):
             t1, t2 = tier_fc1[e], tier_fc2[e]
 
-            wg = gate_w[e].to(dev)
-            wu = up_w[e].to(dev)
-            wd = down_w[e].to(dev)
+            wg, wu, wd = _get_expert_bf16_s2(payload_kind, payload_obj, e)
             H_in_e, He_mid, H_in_ref, H_mid_ref, d_in, d_mid, _, _ = compute_expert_hessians_multidomain(
                 dom_batches, e, wg, wu, wd, H_in_global, H128, s_in, s_mid, spec.swiglu_limit, dev,
                 base_damp=layer_base_damp, cold_damp=cold_damp, bos_clip_mult=bos_clip_mult, keep_dom_data=False,
@@ -1806,7 +1834,7 @@ def run_stage2_encode(
                 b2 = serialize_matrix_payload(H, I, t2, p0_2, p1_2, p2_2, sc2, group_size=0, scale_bytes=2, codec="symvq")
             expert_blobs.append((t1, t2, b1 + b2))
 
-        del gate_w, up_w, down_w, dom_batches
+        del payload_obj, dom_batches
         torch.cuda.empty_cache()
 
         info = write_v4_layer(

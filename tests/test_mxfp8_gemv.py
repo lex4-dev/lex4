@@ -219,6 +219,91 @@ class TestMxfp8DecodeGemv(unittest.TestCase):
             cb = torch.nn.functional.cosine_similarity(y.float().flatten(), ref.float().flatten(), dim=0).item()
             self.assertGreater(cb, 0.9995, f"bmm w4a8 dp4a cos={cb} for M={M}")
 
+    def test_v49_engram_dequant_bit_exact(self) -> None:
+        for N in (1, 16, 120, 1024):
+            w_fp8, w_sc = _make_mxfp8_weight(N, 256, self.dev, seed=700 + N)
+            w_sc[0, 0] = 0
+            w_fp8[0, :32] = 0
+            packed = torch.cat([w_fp8.view(torch.uint8), w_sc], dim=1).contiguous()
+            out = torch.empty((N, 256), dtype=torch.bfloat16, device=self.dev)
+            self.ext.v49_engram_dequant_bf16(packed, out)
+            ref = _ref_dequant_mxfp8(w_fp8, w_sc).to(torch.bfloat16)
+            md = (out.float() - ref.float()).abs().max().item()
+            self.assertLessEqual(md, 1e-6, f"engram dequant mismatch N={N}: {md}")
+
+    def test_v49_rht32_lut4_gemv_bmm_and_dequant_parity(self) -> None:
+        from lex4.engine.mxfp8_gemv import quantize_weight_rht32_lut4
+
+        # 1. Dense GEMV + dequant parity across DeepSeek-V4.1 shapes & M=1..12
+        for N, K in ((512, 1280), (4608, 5120), (5120, 8192)):
+            w = torch.randn((N, K), device=self.dev, dtype=torch.bfloat16) * 0.15
+            w_q4, w_sc = quantize_weight_rht32_lut4(w)
+            w_dq = torch.empty((N, K), device=self.dev, dtype=torch.bfloat16)
+            self.ext.v49_rht32_lut4_dequant_bf16(w_q4, w_sc, w_dq)
+            snr = 10.0 * math.log10(
+                w.float().pow(2).mean().item() / max((w.float() - w_dq.float()).pow(2).mean().item(), 1e-12)
+            )
+            self.assertGreater(snr, 20.5, f"RHT-32 LUT4 weight SNR too low: {snr:.2f} dB")
+            for M in (1, 2, 3, 4, 5, 8, 12):
+                x = torch.randn((M, K), device=self.dev, dtype=torch.bfloat16) * 0.5
+                y = torch.empty((M, N), device=self.dev, dtype=torch.bfloat16)
+                self.ext.v49_rht32_lut4_w4a16_gemv_coop(x, w_q4, w_sc, y)
+                ref = (x.float() @ w_dq.float().t()).to(torch.bfloat16)
+                cos = torch.nn.functional.cosine_similarity(y.float().flatten(), ref.float().flatten(), dim=0).item()
+                self.assertGreater(cos, 0.9998, f"rht32_lut4 gemv vs dequant cos={cos} for M={M} ({N},{K})")
+
+        # 2. Grouped BMM (wo_a [8, 1024, 4096]) parity across M=1,3,5,8
+        G, N, K = 8, 1024, 4096
+        w = torch.randn((G * N, K), device=self.dev, dtype=torch.bfloat16) * 0.15
+        w_q4, w_sc = quantize_weight_rht32_lut4(w)
+        w_dq = torch.empty((G * N, K), device=self.dev, dtype=torch.bfloat16)
+        self.ext.v49_rht32_lut4_dequant_bf16(w_q4, w_sc, w_dq)
+        for M in (1, 3, 5, 8):
+            x = torch.randn((M, G, K), device=self.dev, dtype=torch.bfloat16) * 0.5
+            y = torch.empty((M, G, N), device=self.dev, dtype=torch.bfloat16)
+            self.ext.v49_rht32_lut4_bmm_w4a16_gemv_coop(x, w_q4, w_sc, y)
+            ref = torch.bmm(
+                x.float().transpose(0, 1), w_dq.view(G, N, K).float().transpose(1, 2)
+            ).transpose(0, 1).to(torch.bfloat16)
+            cb = torch.nn.functional.cosine_similarity(y.float().flatten(), ref.float().flatten(), dim=0).item()
+            self.assertGreater(cb, 0.9998, f"rht32_lut4 bmm cos={cb} for M={M}")
+
+    def test_v47_lmhead_zero_barrier_softmax_safe(self) -> None:
+        from lex4.engine.w8a16_dense import quantize_weight_2bit_screen, quantize_weight_per_channel_i8
+
+        V, K, M, k_rescore = 129280, 5120, 5, 256
+        w = torch.randn((V, K), device=self.dev, dtype=torch.bfloat16) * 0.04
+        # Inject realistic sharp logits on a few vocab IDs (simulating real LLM output distribution)
+        x = torch.randn((M, K), device=self.dev, dtype=torch.bfloat16) * 0.5
+        for m in range(M):
+            w[100 + m * 17] = (x[m] * 0.18).to(torch.bfloat16)
+            w[5000 + m * 31] = (x[m] * 0.14).to(torch.bfloat16)
+        w_i8, w_sc = quantize_weight_per_channel_i8(w)
+        w_q2, w_q2_sc = quantize_weight_2bit_screen(w)
+
+        ref = torch.empty((M, V), device=self.dev, dtype=torch.bfloat16)
+        self.ext.v44_w8a16_gemv_coop(x, w_i8, w_sc, ref)
+
+        n_cands = ((V + 255) // 256) * 8
+        out = torch.empty((M, V), device=self.dev, dtype=torch.bfloat16)
+        x_i8 = torch.empty((M, K), device=self.dev, dtype=torch.int8)
+        x_sc = torch.empty((M,), device=self.dev, dtype=torch.float32)
+        x_sum = torch.empty((M,), device=self.dev, dtype=torch.int32)
+        blk_val = torch.empty((M, n_cands), device=self.dev, dtype=torch.float32)
+        blk_idx = torch.empty((M, n_cands), device=self.dev, dtype=torch.int32)
+        top_ids = torch.empty((M, k_rescore), device=self.dev, dtype=torch.int32)
+        self.ext.v47_lmhead_2stage_exact(
+            x, x_i8, x_sc, x_sum, w_q2, w_q2_sc, w_i8, w_sc, blk_val, blk_idx, top_ids, out, k_rescore, 0.0
+        )
+        # 1. Top-1 must be 100% bit-exact
+        self.assertTrue(torch.equal(ref.argmax(dim=-1), out.argmax(dim=-1)))
+        # 2. Softmax KL at T=0.6 must be tiny (< 0.01)
+        p_ref = torch.softmax(ref.float() / 0.6, dim=-1)
+        lp_out = torch.log_softmax(out.float() / 0.6, dim=-1)
+        lp_ref = torch.log_softmax(ref.float() / 0.6, dim=-1)
+        kl = (p_ref * (lp_ref - lp_out)).sum(dim=-1).mean().item()
+        self.assertLess(kl, 0.01, f"T=0.6 2-stage LM-head KL too large: {kl:.5f}")
+
 
 if __name__ == "__main__":
     unittest.main()

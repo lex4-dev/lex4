@@ -168,6 +168,9 @@ class V4TierSlotAllocator:
         # Resident cold experts ordered LRU (front) -> MRU (back) as tie-breaker: e -> (s1, s2)
         self.lru: OrderedDict[int, tuple[int, int]] = OrderedDict()
         self.evictions = 0
+        self._alloc_tick = 0
+        self._cooldown_until = np.zeros((self.E,), dtype=np.int64)
+        self._cooldown_steps = int(os.environ.get("LEX4_PAGER_COOLDOWN_STEPS", "32") or "32")
 
     def is_resident(self, e: int) -> bool:
         return self.loc1[e] >= 0
@@ -213,8 +216,12 @@ class V4TierSlotAllocator:
     ) -> int:
         victim = -1
         best_sc = float("inf")
+        fallback_victim = -1
+        fallback_sc = float("inf")
         sc = self.score
         tf1, tf2 = self.tier_fc1, self.tier_fc2
+        cd = self._cooldown_until
+        now_tick = self._alloc_tick
         for cand in self.lru:
             if protected is not None and cand in protected:
                 continue
@@ -230,9 +237,16 @@ class V4TierSlotAllocator:
                 if not ok:
                     continue
             v = float(sc[cand])
+            if int(cd[cand]) > now_tick:
+                if fallback_victim < 0 or v < fallback_sc:
+                    fallback_sc = v
+                    fallback_victim = cand
+                continue
             if victim < 0 or v < best_sc:
                 best_sc = v
                 victim = cand
+        if victim < 0:
+            victim = fallback_victim
         if victim < 0:
             if require_both:
                 return -1
@@ -280,14 +294,16 @@ class V4TierSlotAllocator:
         self.loc1[e] = s1
         self.loc2[e] = s2
         self.lru[e] = (s1, s2)
-        # Admission grace floor: prevent a freshly fetched cold expert from being insta-evicted 2 tokens
-        # later by stale boot-prior entries before it can accumulate router weight, while keeping it
-        # strictly bounded (`<= 0.25 * steady_sum`) so heavy multi-wave paging can never overflow `score`!
+        self._alloc_tick += 1
+        # Flat admission floor (1.00x min evicted score, ZERO exponential 1.10^k ratchet!)
+        # paired with a short cooldown window so newly loaded experts survive briefly without
+        # artificially outscoring real working-set domain experts.
         if boost_on_install and evicted:
             ev_cap = self.steady_sum * 0.25
-            ev_floor = min(max(float(self.score[v]) for v in evicted) * 1.10, ev_cap)
+            ev_floor = min(min(float(self.score[v]) for v in evicted), ev_cap)
             if float(self.score[e]) < ev_floor:
                 self.score[e] = ev_floor
+            self._cooldown_until[e] = self._alloc_tick + self._cooldown_steps
         return s1, s2, evicted
 
 
@@ -643,20 +659,30 @@ class V4LayerPager:
         self.miss_flags = torch.zeros((self.E,), dtype=torch.uint8, pin_memory=True)
         self.miss_flags_np = self.miss_flags.numpy()
 
-        # Pinned shadow location tables for 1-us non-blocking Stream-0 table updates!
-        self.loc1_pin = torch.tensor(self.alloc.loc1, dtype=torch.int32, pin_memory=True)
-        self.loc2_pin = torch.tensor(self.alloc.loc2, dtype=torch.int32, pin_memory=True)
-        self.loc1_np = self.loc1_pin.numpy()
-        self.loc2_np = self.loc2_pin.numpy()
+        # Canonical CPU location shadow + 4-slot pinned DMA ring (ZERO main-thread _loc_ev stalls!)
+        self.loc1_np = np.asarray(self.alloc.loc1, dtype=np.int32).copy()
+        self.loc2_np = np.asarray(self.alloc.loc2, dtype=np.int32).copy()
+        self._loc1_ring = [torch.tensor(self.alloc.loc1, dtype=torch.int32, pin_memory=True) for _ in range(4)]
+        self._loc2_ring = [torch.tensor(self.alloc.loc2, dtype=torch.int32, pin_memory=True) for _ in range(4)]
+        self._loc1_ring_np = [t.numpy() for t in self._loc1_ring]
+        self._loc2_ring_np = [t.numpy() for t in self._loc2_ring]
+        self._loc_evs = (
+            [torch.cuda.Event() for _ in range(4)]
+            if (device.type == "cuda" and torch.cuda.is_available())
+            else None
+        )
+        self._loc_busy = [False, False, False, False]
+        self._loc_ring_idx = 0
+        # Backwards-compat aliases for any external inspector
+        self.loc1_pin = self._loc1_ring[0]
+        self.loc2_pin = self._loc2_ring[0]
 
         self._rt_layer = None  # attached by LexiconV4MoELayer after construction
         self._global_pager = None  # attached by V4GlobalPager.register_layer
         self._step_mode_override: str | None = None
         self._exact_decode_ready: bool = False
-        self._loc_ev: torch.cuda.Event | None = (
-            torch.cuda.Event() if (device.type == "cuda" and torch.cuda.is_available()) else None
-        )
-        self._loc_ev_busy: bool = False
+        self._loc_ev = None
+        self._loc_ev_busy = False
 
         # Telemetry
         self.prefill_loads = 0
@@ -670,15 +696,15 @@ class V4LayerPager:
         # Adaptive prefill controls (-1 = 100% exact wave prefill; 0 = pure async; >0 = top-K heavy sync)
         # Short prompts (T < 1024): keep 1.5-1.9s TTFT; long chunks (T >= 1024): resident-mass-gated
         # warming so multi-chunk 20K-42K prefills never self-thrash NVMe across 20+ chunks!
-        self.prefill_sync_max = int(os.environ.get("LEXICON_V4_PREFILL_SYNC_MAX", "3"))
+        self.prefill_sync_max = int(os.environ.get("LEXICON_V4_PREFILL_SYNC_MAX", "4"))
         self.prefill_long_min_tokens = int(os.environ.get("LEXICON_V4_PREFILL_LONG_MIN_TOKENS", "1024"))
         self.prefill_long_sync_max = int(os.environ.get("LEXICON_V4_PREFILL_LONG_SYNC_MAX", "4"))
         self.prefill_long_hit_target = float(os.environ.get("LEXICON_V4_PREFILL_LONG_HIT_TARGET", "0.72"))
         self.prefill_max_decay_tokens = float(os.environ.get("LEXICON_V4_PREFILL_MAX_DECAY_TOKENS", "256"))
-        self.prefill_async_max = int(os.environ.get("LEXICON_V4_PREFILL_ASYNC_MAX", "16"))
-        self.prefill_min_share = float(os.environ.get("LEXICON_V4_PREFILL_MIN_SHARE", "0.010"))
-        self.prefill_long_min_share = float(os.environ.get("LEXICON_V4_PREFILL_LONG_MIN_SHARE", "0.0060"))
-        self.prefill_async_min_share = float(os.environ.get("LEXICON_V4_PREFILL_ASYNC_MIN_SHARE", "0.0020"))
+        self.prefill_async_max = int(os.environ.get("LEXICON_V4_PREFILL_ASYNC_MAX", "8"))
+        self.prefill_min_share = float(os.environ.get("LEXICON_V4_PREFILL_MIN_SHARE", "0.015"))
+        self.prefill_long_min_share = float(os.environ.get("LEXICON_V4_PREFILL_LONG_MIN_SHARE", "0.0080"))
+        self.prefill_async_min_share = float(os.environ.get("LEXICON_V4_PREFILL_ASYNC_MIN_SHARE", "0.0150"))
 
     def attach_layer(self, rt_layer) -> None:
         self._rt_layer = rt_layer
@@ -705,9 +731,8 @@ class V4LayerPager:
         return ready
 
     def _wait_loc_table_ready(self) -> None:
-        if getattr(self, "_loc_ev_busy", False) and getattr(self, "_loc_ev", None) is not None:
-            self._loc_ev.synchronize()
-            self._loc_ev_busy = False
+        # 4-slot ring decouples CPU `loc1_np`/`loc2_np` writes from in-flight GPU DMA!
+        return None
 
     def close(self) -> None:
         if getattr(self, "fd_direct", -1) >= 0:
@@ -832,12 +857,19 @@ class V4LayerPager:
     def _sync_loc_tables_to_gpu(self) -> None:
         rt = self._rt_layer
         assert rt is not None
-        rt.e_to_loc_fc1.copy_(self.loc1_pin, non_blocking=True)
-        rt.e_to_loc_fc2.copy_(self.loc2_pin, non_blocking=True)
-        loc_ev = getattr(self, "_loc_ev", None)
-        if loc_ev is not None:
-            loc_ev.record(torch.cuda.current_stream(self.device))
-            self._loc_ev_busy = True
+        slot = self._loc_ring_idx & 3
+        self._loc_ring_idx += 1
+        if self._loc_evs is not None and self._loc_busy[slot]:
+            if not self._loc_evs[slot].query():
+                self._loc_evs[slot].synchronize()
+            self._loc_busy[slot] = False
+        self._loc1_ring_np[slot][:] = self.loc1_np
+        self._loc2_ring_np[slot][:] = self.loc2_np
+        rt.e_to_loc_fc1.copy_(self._loc1_ring[slot], non_blocking=True)
+        rt.e_to_loc_fc2.copy_(self._loc2_ring[slot], non_blocking=True)
+        if self._loc_evs is not None:
+            self._loc_evs[slot].record(torch.cuda.current_stream(self.device))
+            self._loc_busy[slot] = True
 
     def _collect_slot_copy_descs(
         self, e: int, s1: int, s2: int, pin_buf: torch.Tensor, descs: list[tuple[int, int, int]]
@@ -1331,6 +1363,8 @@ class V4GlobalPager:
         self._all_flags_pin = torch.zeros((n_l, 2, max_e), dtype=torch.int32, pin_memory=True)
         self._all_flags_pin_np = self._all_flags_pin.numpy()
         self._cold_mask_np = np.ones((n_l, max_e), dtype=bool)
+        self._miss_streak_np = np.zeros((n_l, max_e), dtype=np.uint8)
+        self._miss_streak_req = max(1, int(os.environ.get("LEX4_DECODE_MISS_STREAK", "2") or "2"))
         self._snap_ev = torch.cuda.Event()
         self._snap_pending = False
         for i, lp in enumerate(self._layer_list):
@@ -1562,11 +1596,31 @@ class V4GlobalPager:
                 cold_m = self._cold_mask_np
                 if self.step_mode != "fast":
                     m_li, m_ei = np.nonzero(flags_2d >= 2)
-                    for k_idx in range(m_li.size):
-                        lp = layers[int(m_li[k_idx])]
-                        e = int(m_ei[k_idx])
-                        if e < lp.E and not lp.alloc.is_resident(e):
-                            lp.miss_flags_np[e] = 2
+                    streak = self._miss_streak_np
+                    req_s = self._miss_streak_req
+                    if req_s <= 1:
+                        for k_idx in range(m_li.size):
+                            lp = layers[int(m_li[k_idx])]
+                            e = int(m_ei[k_idx])
+                            if e < lp.E and not lp.alloc.is_resident(e):
+                                lp.miss_flags_np[e] = 2
+                    else:
+                        # 2-miss debounce: ignore 1-token noise flukes; only page experts that miss
+                        # repeatedly (or hit extreme mass >= 2 tokens in one harvest window!).
+                        for k_idx in range(m_li.size):
+                            li = int(m_li[k_idx])
+                            e = int(m_ei[k_idx])
+                            lp = layers[li]
+                            if e >= lp.E or lp.alloc.is_resident(e):
+                                continue
+                            ns = int(streak[li, e]) + (2 if int(mass_2d[li, e]) >= 1536 else 1)
+                            if ns >= req_s:
+                                lp.miss_flags_np[e] = 2
+                                streak[li, e] = 0
+                            else:
+                                streak[li, e] = ns
+                        if (self._step_counter & 31) == 0:
+                            streak[streak > 0] -= 1
                 inv_1024 = 1.0 / 1024.0
                 for i, lp in enumerate(layers):
                     ms = int(m_sums[i])

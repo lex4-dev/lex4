@@ -25,7 +25,7 @@ from .symvq_legacy import SYMVQ_LEGACY_SRC
 from .trellis_v2_ops import TRELLIS_V2_OPS_SRC
 from .trellis_v3 import TRELLIS_V3_SRC
 
-KERNEL_ABI_VERSION = "mma_v23"
+KERNEL_ABI_VERSION = "mma_v26"
 
 EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v4_mma_forward",
@@ -74,6 +74,10 @@ EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v48_w4a8_bmm_gemv_dp4a",
     "v48_w4_g32_dequant_bf16",
     "v48_w4_asym16_dequant_bf16",
+    "v49_engram_dequant_bf16",
+    "v49_rht32_lut4_w4a16_gemv_coop",
+    "v49_rht32_lut4_bmm_w4a16_gemv_coop",
+    "v49_rht32_lut4_dequant_bf16",
 )
 
 CPP_DECLARATIONS = """
@@ -341,6 +345,16 @@ void v48_w4a8_bmm_gemv_dp4a(
 void v48_w4_g32_dequant_bf16(torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor out_bf16);
 
 void v48_w4_asym16_dequant_bf16(torch::Tensor w_q4, torch::Tensor w_sm, torch::Tensor out_bf16);
+
+void v49_engram_dequant_bf16(torch::Tensor packed_u8, torch::Tensor out_bf16);
+
+void v49_rht32_lut4_w4a16_gemv_coop(
+    torch::Tensor x_bf16, torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor y_bf16);
+
+void v49_rht32_lut4_bmm_w4a16_gemv_coop(
+    torch::Tensor x_bf16, torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor y_bf16);
+
+void v49_rht32_lut4_dequant_bf16(torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor out_bf16);
 """
 
 

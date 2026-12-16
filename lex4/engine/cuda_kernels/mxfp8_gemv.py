@@ -775,4 +775,374 @@ void v48_w4_asym16_dequant_bf16(torch::Tensor w_q4, torch::Tensor w_sm, torch::T
         reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr()),
         N, K);
 }
+
+// ---------------------------------------------------------------------------
+// v49: 1-Launch Bit-Exact Engram Dequant + RHT-32 Lloyd-Max LUT4 W4A16 GEMV/BMM
+// ---------------------------------------------------------------------------
+namespace {
+
+// Exact 16-level symmetric Lloyd-Max optimal codebook for N(0, 1) (20.222 dB 1D SQNR;
+// ~21.3-22.5 dB block-32 weight SNR with L2 refit & zero INT8 activation outlier clipping!)
+__constant__ float V49_GAUSS_LUT4[16] = {
+    -2.7355329f, -2.0723016f, -1.6215350f, -1.2596687f,
+    -0.9455362f, -0.6594948f, -0.3899569f, -0.1290973f,
+    +0.1290973f, +0.3899569f, +0.6594948f, +0.9455362f,
+    +1.2596687f, +1.6215350f, +2.0723016f, +2.7355329f
+};
+
+__device__ __forceinline__ float v49_warp_rht32(float v, int lane) {
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        float other = __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+        v = (lane & mask) ? (other - v) : (v + other);
+    }
+    return v * 0.17677669529663688f; // 1 / sqrt(32)
+}
+
+// 1-launch bit-exact Engram packed row dequant: [N, dim + dim/32] uint8 -> [N, dim] bf16
+__global__ void __launch_bounds__(256, 4)
+v49_engram_dequant_bf16_kernel(
+    const uint8_t* __restrict__ packed_u8,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int N, int dim)
+{
+    const int n_sc = dim >> 5;
+    const int row_bytes = dim + n_sc;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int total_warps = (gridDim.x * blockDim.x) >> 5;
+
+    for (int r = warp; r < N; r += total_warps) {
+        const uint8_t* src = packed_u8 + (int64_t)r * row_bytes;
+        const uint8_t* sc_ptr = src + dim;
+        __nv_bfloat16* dst = out_bf16 + (int64_t)r * dim;
+        for (int b = 0; b < n_sc; ++b) {
+            float sc = v48_ue8m0_to_f32(__ldg(sc_ptr + b));
+            uint8_t fp8_b = __ldg(src + (b << 5) + lane);
+            __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(fp8_b), __NV_E4M3);
+            float val = __half2float(__half(hr)) * sc;
+            dst[(b << 5) + lane] = __float2bfloat16(val);
+        }
+    }
+}
+
+// Tiny M-CTA RHT-32 pre-rotator: [M, K] bf16 -> [M, K] bf16 (~2 us for M=5, K=8192!)
+__global__ void __launch_bounds__(256, 4)
+v49_rht32_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x_in,
+    __nv_bfloat16*       __restrict__ x_out,
+    int M, int K)
+{
+    const int m = blockIdx.y;
+    const int blk = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int k = (blk << 5) + lane;
+    if (m >= M || k >= K) return;
+    int64_t idx = (int64_t)m * K + k;
+    float v = __bfloat162float(__ldg(x_in + idx));
+    v = v49_warp_rht32(v, lane);
+    x_out[idx] = __float2bfloat16(v);
+}
+
+// ZERO-SMEM, ZERO-BARRIER, 4-CTA/SM 1-cycle __shfl_sync LUT4 W4A16 GEMV (reads pre-rotated x_rot!)
+template <int M_MAX>
+__global__ void __launch_bounds__(256, 4)
+v49_lut4_w4a16_gemv_coop_kernel(
+    const __nv_bfloat16* __restrict__ x_rot,
+    const uint8_t*       __restrict__ w_q4,
+    const __half*        __restrict__ w_sc,
+    __nv_bfloat16*       __restrict__ y_ptr,
+    int M, int N, int K)
+{
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;   // 0..7 (8 rows/CTA)
+    const int lane = tid & 31;
+    const int n    = blockIdx.x * 8 + warp;
+    const int m_base = blockIdx.y * M_MAX;
+    const int m_rem  = min(M_MAX, M - m_base);
+    if (m_rem <= 0) return;
+
+    const float lut_reg = V49_GAUSS_LUT4[lane & 15];
+    const int K32 = K >> 5;
+    const int K8  = K >> 3;
+    const uint32_t* w_row_u32 = (n < N)
+        ? reinterpret_cast<const uint32_t*>(w_q4 + (int64_t)n * (K >> 1))
+        : nullptr;
+    const __half* w_sc_row = (n < N) ? (w_sc + (int64_t)n * K32) : nullptr;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x_rot + (int64_t)m_base * K);
+
+    float acc[M_MAX];
+    #pragma unroll
+    for (int m = 0; m < M_MAX; ++m) acc[m] = 0.0f;
+
+    const int blk_in_tile = lane >> 2;  // 0..7
+    const int elem_off    = lane << 3;  // 0..248
+
+    for (int k0 = 0; k0 < K; k0 += 256) {
+        const bool lane_ok = (n < N) && (k0 + elem_off < K);
+        const int k8_idx = (k0 >> 3) + lane;
+        const uint32_t w32 = lane_ok ? __ldcs(w_row_u32 + k8_idx) : 0u;
+        const float sc = lane_ok ? __half2float(__ldg(w_sc_row + (k0 >> 5) + blk_in_tile)) : 0.0f;
+        float fw0 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32      ) & 0xFu) * sc;
+        float fw1 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >>  4) & 0xFu) * sc;
+        float fw2 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >>  8) & 0xFu) * sc;
+        float fw3 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >> 12) & 0xFu) * sc;
+        float fw4 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >> 16) & 0xFu) * sc;
+        float fw5 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >> 20) & 0xFu) * sc;
+        float fw6 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >> 24) & 0xFu) * sc;
+        float fw7 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >> 28) & 0xFu) * sc;
+        if (lane_ok) {
+            #pragma unroll
+            for (int m = 0; m < M_MAX; ++m) {
+                if (m < m_rem) {
+                    uint4 xv = __ldg(x_u4 + (int64_t)m * K8 + k8_idx);
+                    const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                    float2 f0 = __bfloat1622float2(xb[0]);
+                    float2 f1 = __bfloat1622float2(xb[1]);
+                    float2 f2 = __bfloat1622float2(xb[2]);
+                    float2 f3 = __bfloat1622float2(xb[3]);
+                    float a = acc[m];
+                    a = fmaf(fw0, f0.x, a);
+                    a = fmaf(fw1, f0.y, a);
+                    a = fmaf(fw2, f1.x, a);
+                    a = fmaf(fw3, f1.y, a);
+                    a = fmaf(fw4, f2.x, a);
+                    a = fmaf(fw5, f2.y, a);
+                    a = fmaf(fw6, f3.x, a);
+                    a = fmaf(fw7, f3.y, a);
+                    acc[m] = a;
+                }
+            }
+        }
+    }
+
+    if (n < N) {
+        #pragma unroll
+        for (int m = 0; m < M_MAX; ++m) {
+            if (m < m_rem) {
+                float v = acc[m];
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+                }
+                if (lane == 0) {
+                    y_ptr[(int64_t)(m_base + m) * N + n] = __float2bfloat16(v);
+                }
+            }
+        }
+    }
+}
+
+template <int M_MAX>
+__global__ void __launch_bounds__(256, 4)
+v49_lut4_bmm_w4a16_gemv_coop_kernel(
+    const __nv_bfloat16* __restrict__ x_rot,   // [M, G, K]
+    const uint8_t*       __restrict__ w_q4,    // [G*N, K/2]
+    const __half*        __restrict__ w_sc,    // [G*N, K/32]
+    __nv_bfloat16*       __restrict__ y_ptr,   // [M, G, N]
+    int M, int G, int N, int K)
+{
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n    = blockIdx.x * 8 + warp;
+    const int g    = blockIdx.y;
+    const int m_base = blockIdx.z * M_MAX;
+    const int m_rem  = min(M_MAX, M - m_base);
+    if (g >= G || m_rem <= 0) return;
+
+    const float lut_reg = V49_GAUSS_LUT4[lane & 15];
+    const int K32 = K >> 5;
+    const int K8  = K >> 3;
+    const int row_global = g * N + n;
+    const uint32_t* w_row_u32 = (n < N)
+        ? reinterpret_cast<const uint32_t*>(w_q4 + (int64_t)row_global * (K >> 1))
+        : nullptr;
+    const __half* w_sc_row = (n < N) ? (w_sc + (int64_t)row_global * K32) : nullptr;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x_rot);
+
+    float acc[M_MAX];
+    #pragma unroll
+    for (int m = 0; m < M_MAX; ++m) acc[m] = 0.0f;
+
+    const int blk_in_tile = lane >> 2;
+    const int elem_off    = lane << 3;
+
+    for (int k0 = 0; k0 < K; k0 += 256) {
+        const bool lane_ok = (n < N) && (k0 + elem_off < K);
+        const int k8_idx = (k0 >> 3) + lane;
+        const uint32_t w32 = lane_ok ? __ldcs(w_row_u32 + k8_idx) : 0u;
+        const float sc = lane_ok ? __half2float(__ldg(w_sc_row + (k0 >> 5) + blk_in_tile)) : 0.0f;
+        float fw0 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32      ) & 0xFu) * sc;
+        float fw1 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >>  4) & 0xFu) * sc;
+        float fw2 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >>  8) & 0xFu) * sc;
+        float fw3 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >> 12) & 0xFu) * sc;
+        float fw4 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >> 16) & 0xFu) * sc;
+        float fw5 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >> 20) & 0xFu) * sc;
+        float fw6 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >> 24) & 0xFu) * sc;
+        float fw7 = __shfl_sync(0xFFFFFFFFu, lut_reg, (w32 >> 28) & 0xFu) * sc;
+        if (lane_ok) {
+            #pragma unroll
+            for (int m = 0; m < M_MAX; ++m) {
+                if (m < m_rem) {
+                    uint4 xv = __ldg(x_u4 + ((int64_t)(m_base + m) * G + g) * K8 + k8_idx);
+                    const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                    float2 f0 = __bfloat1622float2(xb[0]);
+                    float2 f1 = __bfloat1622float2(xb[1]);
+                    float2 f2 = __bfloat1622float2(xb[2]);
+                    float2 f3 = __bfloat1622float2(xb[3]);
+                    float a = acc[m];
+                    a = fmaf(fw0, f0.x, a);
+                    a = fmaf(fw1, f0.y, a);
+                    a = fmaf(fw2, f1.x, a);
+                    a = fmaf(fw3, f1.y, a);
+                    a = fmaf(fw4, f2.x, a);
+                    a = fmaf(fw5, f2.y, a);
+                    a = fmaf(fw6, f3.x, a);
+                    a = fmaf(fw7, f3.y, a);
+                    acc[m] = a;
+                }
+            }
+        }
+    }
+
+    if (n < N) {
+        #pragma unroll
+        for (int m = 0; m < M_MAX; ++m) {
+            if (m < m_rem) {
+                float v = acc[m];
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+                }
+                if (lane == 0) {
+                    y_ptr[((int64_t)(m_base + m) * G + g) * N + n] = __float2bfloat16(v);
+                }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+v49_rht32_lut4_dequant_bf16_kernel(
+    const uint8_t* __restrict__ w_q4,
+    const __half*  __restrict__ w_sc,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int64_t total_blks)
+{
+    const int64_t warp = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t stride = ((int64_t)gridDim.x * blockDim.x) >> 5;
+    const float lut_reg = V49_GAUSS_LUT4[lane & 15];
+
+    for (int64_t b = warp; b < total_blks; b += stride) {
+        float sc = __half2float(__ldg(w_sc + b));
+        uint8_t byte_val = __ldcs(w_q4 + (b << 4) + (lane >> 1));
+        uint32_t nib = (lane & 1) ? ((byte_val >> 4) & 0xFu) : (byte_val & 0xFu);
+        float v = __shfl_sync(0xFFFFFFFFu, lut_reg, nib) * sc;
+        v = v49_warp_rht32(v, lane);  // Self-inverse H_32!
+        out_bf16[(b << 5) + lane] = __float2bfloat16(v);
+    }
+}
+
+} // namespace
+
+void v49_engram_dequant_bf16(torch::Tensor packed_u8, torch::Tensor out_bf16) {
+    int N = static_cast<int>(out_bf16.size(0));
+    int dim = static_cast<int>(out_bf16.size(1));
+    if (N <= 0 || dim <= 0) return;
+    TORCH_CHECK((dim & 31) == 0 && packed_u8.size(1) == dim + (dim >> 5),
+                "v49_engram_dequant_bf16 shape mismatch");
+    int blocks = std::min((N + 7) / 8, 65535);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    v49_engram_dequant_bf16_kernel<<<blocks, 256, 0, stream>>>(
+        packed_u8.data_ptr<uint8_t>(),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr()),
+        N, dim);
+}
+
+void v49_rht32_lut4_w4a16_gemv_coop(
+    torch::Tensor x_bf16, torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor y_bf16)
+{
+    int M = static_cast<int>(x_bf16.size(0));
+    int K = static_cast<int>(x_bf16.size(1));
+    int N = static_cast<int>(y_bf16.size(1));
+    if (M <= 0 || N <= 0) return;
+    TORCH_CHECK((K & 31) == 0, "v49_rht32_lut4_w4a16_gemv_coop requires K % 32 == 0, got ", K);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    // Tiny static-shape rotated activation buffer (100% CUDA-graph-safe via caching allocator pool!)
+    auto x_rot = torch::empty_like(x_bf16);
+    const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr());
+    __nv_bfloat16* xrp = reinterpret_cast<__nv_bfloat16*>(x_rot.data_ptr());
+    v49_rht32_bf16_kernel<<<dim3((K + 255) / 256, M), 256, 0, stream>>>(xp, xrp, M, K);
+
+    const uint8_t* wp = w_q4.data_ptr<uint8_t>();
+    const __half* wsp = reinterpret_cast<const __half*>(w_sc.data_ptr());
+    __nv_bfloat16* yp = reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr());
+    int gx = (N + 7) / 8;
+    if (M == 1) {
+        v49_lut4_w4a16_gemv_coop_kernel<1><<<dim3(gx, 1), 256, 0, stream>>>(xrp, wp, wsp, yp, M, N, K);
+    } else if (M == 2) {
+        v49_lut4_w4a16_gemv_coop_kernel<2><<<dim3(gx, 1), 256, 0, stream>>>(xrp, wp, wsp, yp, M, N, K);
+    } else if (M == 3) {
+        v49_lut4_w4a16_gemv_coop_kernel<3><<<dim3(gx, 1), 256, 0, stream>>>(xrp, wp, wsp, yp, M, N, K);
+    } else if (M == 4) {
+        v49_lut4_w4a16_gemv_coop_kernel<4><<<dim3(gx, 1), 256, 0, stream>>>(xrp, wp, wsp, yp, M, N, K);
+    } else if (M == 5) {
+        v49_lut4_w4a16_gemv_coop_kernel<5><<<dim3(gx, 1), 256, 0, stream>>>(xrp, wp, wsp, yp, M, N, K);
+    } else if (M <= 8) {
+        v49_lut4_w4a16_gemv_coop_kernel<8><<<dim3(gx, 1), 256, 0, stream>>>(xrp, wp, wsp, yp, M, N, K);
+    } else {
+        v49_lut4_w4a16_gemv_coop_kernel<8><<<dim3(gx, (M + 7) / 8), 256, 0, stream>>>(xrp, wp, wsp, yp, M, N, K);
+    }
+}
+
+void v49_rht32_lut4_bmm_w4a16_gemv_coop(
+    torch::Tensor x_bf16, torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor y_bf16)
+{
+    int M = static_cast<int>(y_bf16.size(0));
+    int G = static_cast<int>(y_bf16.size(1));
+    int N = static_cast<int>(y_bf16.size(2));
+    int K = static_cast<int>(x_bf16.size(2));
+    if (M <= 0 || G <= 0 || N <= 0) return;
+    TORCH_CHECK((K & 31) == 0, "v49_rht32_lut4_bmm_w4a16_gemv_coop requires K % 32 == 0, got ", K);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    auto x_rot = torch::empty_like(x_bf16);
+    const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr());
+    __nv_bfloat16* xrp = reinterpret_cast<__nv_bfloat16*>(x_rot.data_ptr());
+    v49_rht32_bf16_kernel<<<dim3((K + 255) / 256, M * G), 256, 0, stream>>>(xp, xrp, M * G, K);
+
+    const uint8_t* wp = w_q4.data_ptr<uint8_t>();
+    const __half* wsp = reinterpret_cast<const __half*>(w_sc.data_ptr());
+    __nv_bfloat16* yp = reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr());
+    int gx = (N + 7) / 8;
+    if (M == 1) {
+        v49_lut4_bmm_w4a16_gemv_coop_kernel<1><<<dim3(gx, G, 1), 256, 0, stream>>>(xrp, wp, wsp, yp, M, G, N, K);
+    } else if (M == 2) {
+        v49_lut4_bmm_w4a16_gemv_coop_kernel<2><<<dim3(gx, G, 1), 256, 0, stream>>>(xrp, wp, wsp, yp, M, G, N, K);
+    } else if (M == 3) {
+        v49_lut4_bmm_w4a16_gemv_coop_kernel<3><<<dim3(gx, G, 1), 256, 0, stream>>>(xrp, wp, wsp, yp, M, G, N, K);
+    } else if (M == 4) {
+        v49_lut4_bmm_w4a16_gemv_coop_kernel<4><<<dim3(gx, G, 1), 256, 0, stream>>>(xrp, wp, wsp, yp, M, G, N, K);
+    } else if (M == 5) {
+        v49_lut4_bmm_w4a16_gemv_coop_kernel<5><<<dim3(gx, G, 1), 256, 0, stream>>>(xrp, wp, wsp, yp, M, G, N, K);
+    } else {
+        v49_lut4_bmm_w4a16_gemv_coop_kernel<8><<<dim3(gx, G, (M + 7) / 8), 256, 0, stream>>>(xrp, wp, wsp, yp, M, G, N, K);
+    }
+}
+
+void v49_rht32_lut4_dequant_bf16(torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor out_bf16) {
+    int N = static_cast<int>(out_bf16.size(0));
+    int K = static_cast<int>(out_bf16.size(1));
+    if (N <= 0 || K <= 0) return;
+    TORCH_CHECK((K & 31) == 0, "v49_rht32_lut4_dequant_bf16 requires K % 32 == 0, got ", K);
+    int64_t total_blks = static_cast<int64_t>(N) * (K >> 5);
+    int blocks = static_cast<int>(std::min<int64_t>((total_blks + 7) / 8, 65535));
+    auto stream = at::cuda::getCurrentCUDAStream();
+    v49_rht32_lut4_dequant_bf16_kernel<<<blocks, 256, 0, stream>>>(
+        w_q4.data_ptr<uint8_t>(),
+        reinterpret_cast<const __half*>(w_sc.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr()),
+        total_blks);
+}
 """

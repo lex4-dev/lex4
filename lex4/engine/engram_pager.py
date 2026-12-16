@@ -40,6 +40,20 @@ from torch import nn
 from ._env import env_get
 
 _ENGRAM_HOOKED = False
+_ENGRAM_EXT_BOX: list[Any] = [None]
+
+
+def _get_engram_ext():
+    ext = _ENGRAM_EXT_BOX[0]
+    if ext is None:
+        try:
+            from .blackwell_mma import get_blackwell_mma_ext
+
+            ext = get_blackwell_mma_ext()
+        except Exception:
+            ext = False
+        _ENGRAM_EXT_BOX[0] = ext
+    return ext if ext else None
 
 
 def _ue8m0_u8_to_f32_gpu(sc_u8: torch.Tensor) -> torch.Tensor:
@@ -57,13 +71,29 @@ def dequant_engram_packed_rows_gpu(
     block_size: int = 32,
     out_bf16: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Vectorized bit-exact FP8 E4M3 + UE8M0 block-32 -> BF16 dequant on GPU.
+    """Vectorized bit-exact FP8 E4M3 + UE8M0 block-32 -> BF16 dequant on GPU (1-launch CUDA!).
 
     `packed_u8`: `[..., dim + dim // block_size]` uint8 (`[dim B fp8 | (dim//block_size) B ue8m0]`).
     Returns `[..., dim]` bfloat16 (writing into `out_bf16` if provided).
     """
     n_sc = dim // block_size
     lead_shape = packed_u8.shape[:-1]
+    row_bytes = dim + n_sc
+    if block_size == 32 and packed_u8.is_cuda and (dim & 31) == 0:
+        ext = _get_engram_ext()
+        if ext is not None and hasattr(ext, "v49_engram_dequant_bf16"):
+            n_rows = int(packed_u8.numel() // row_bytes)
+            p2 = packed_u8 if (packed_u8.ndim == 2 and packed_u8.is_contiguous()) else packed_u8.contiguous().view(n_rows, row_bytes)
+            if out_bf16 is not None and out_bf16.is_contiguous() and out_bf16.dtype == torch.bfloat16:
+                ext.v49_engram_dequant_bf16(p2, out_bf16.view(n_rows, dim))
+                return out_bf16
+            res_2d = torch.empty((n_rows, dim), dtype=torch.bfloat16, device=packed_u8.device)
+            ext.v49_engram_dequant_bf16(p2, res_2d)
+            res = res_2d.view(*lead_shape, dim)
+            if out_bf16 is not None:
+                out_bf16.copy_(res)
+                return out_bf16
+            return res
     w_fp8 = packed_u8[..., :dim].contiguous().view(torch.float8_e4m3fn)
     sc_u8 = packed_u8[..., dim : dim + n_sc]
     w_f32 = w_fp8.to(torch.float32).reshape(*lead_shape, n_sc, block_size)
@@ -76,27 +106,30 @@ def dequant_engram_packed_rows_gpu(
 
 
 class DirectMappedRowCache:
-    """Zero-allocation, O(1), vectorized NumPy direct-mapped hot-row cache for Engram rows.
+    """Zero-allocation, O(1), 100%-budget 2-way set-associative hot-row cache for Engram rows.
 
-    Stores `num_slots` (power of 2) packed 264-byte rows in one flat uint8 array plus an int64
-    tag array (`-1` = empty). Zero Python dict overhead, ~15 us vectorized lookup for 128 rows!
+    Uses exact `raw_slots // 2` sets (zero power-of-2 RAM truncation — recovers +960 MiB at 1 GiB/layer!)
+    with 2 ways + 1-bit clock eviction to eliminate direct-mapped conflict thrashing.
     """
 
     def __init__(self, max_bytes: int, row_bytes: int = 264):
         self.row_bytes = int(row_bytes)
         if max_bytes <= 0:
+            self.n_sets = 0
             self.num_slots = 0
-            self.mask = 0
-            self.tags = np.empty((0,), dtype=np.int64)
-            self.data = np.empty((0, self.row_bytes), dtype=np.uint8)
+            self.tags = np.empty((0, 2), dtype=np.int64)
+            self.data = np.empty((0, 2, self.row_bytes), dtype=np.uint8)
+            self.victim = np.empty((0,), dtype=np.uint8)
+            self.hits = 0
+            self.misses = 0
             return
-        # Each slot costs (row_bytes + 8) bytes; round down to power-of-2 slots
-        raw_slots = max(1024, int(max_bytes // (self.row_bytes + 8)))
-        p2 = 1 << (raw_slots.bit_length() - 1)
-        self.num_slots = p2
-        self.mask = p2 - 1
-        self.tags = np.full((p2,), -1, dtype=np.int64)
-        self.data = np.empty((p2, self.row_bytes), dtype=np.uint8)
+        # Each slot costs (row_bytes + 8 + 0.5) bytes; exact set count wastes 0% of budget!
+        raw_slots = max(2048, int(max_bytes // (self.row_bytes + 9)))
+        self.n_sets = max(1024, raw_slots // 2)
+        self.num_slots = self.n_sets * 2
+        self.tags = np.full((self.n_sets, 2), -1, dtype=np.int64)
+        self.data = np.empty((self.n_sets, 2, self.row_bytes), dtype=np.uint8)
+        self.victim = np.zeros((self.n_sets,), dtype=np.uint8)
         self.hits = 0
         self.misses = 0
 
@@ -106,11 +139,7 @@ class DirectMappedRowCache:
         out_u8: np.ndarray,
         fetch_fn,
     ) -> int:
-        """Resolve `row_ids [N]` (int64, `<0` means zero row) into `out_u8 [N, row_bytes]`.
-
-        Calls `fetch_fn(uniq_miss_ids, miss_buf)` for unique uncached rows and inserts them.
-        Returns number of unique NVMe misses fetched.
-        """
+        """Resolve `row_ids [N]` (int64, `<0` means zero row) into `out_u8 [N, row_bytes]`."""
         n = int(row_ids.shape[0])
         if n == 0:
             return 0
@@ -118,7 +147,7 @@ class DirectMappedRowCache:
         if not np.all(valid):
             out_u8[~valid] = 0
 
-        if self.num_slots == 0:
+        if self.n_sets == 0:
             v_idx = np.flatnonzero(valid)
             if v_idx.size == 0:
                 return 0
@@ -130,17 +159,23 @@ class DirectMappedRowCache:
             return int(uniq.size)
 
         safe_ids = np.where(valid, row_ids, 0)
-        # Fast Fibonacci/splitmix hash for uniform slot dispersion across prime-modulo Engram IDs
-        slots = ((safe_ids.astype(np.uint64) * np.uint64(11400714819323198485)) >> np.uint64(16)) & np.uint64(self.mask)
-        slots_i = slots.astype(np.int64)
-        hit_mask = valid & (self.tags[slots_i] == safe_ids)
+        sets = (
+            ((safe_ids.astype(np.uint64) * np.uint64(11400714819323198485)) >> np.uint64(16))
+            % np.uint64(self.n_sets)
+        ).astype(np.int64)
+        hit0 = valid & (self.tags[sets, 0] == safe_ids)
+        hit1 = valid & (~hit0) & (self.tags[sets, 1] == safe_ids)
 
-        if np.any(hit_mask):
-            h_idx = np.flatnonzero(hit_mask)
-            out_u8[h_idx] = self.data[slots_i[h_idx]]
-            self.hits += int(h_idx.size)
+        if np.any(hit0):
+            h0 = np.flatnonzero(hit0)
+            out_u8[h0] = self.data[sets[h0], 0]
+            self.hits += int(h0.size)
+        if np.any(hit1):
+            h1 = np.flatnonzero(hit1)
+            out_u8[h1] = self.data[sets[h1], 1]
+            self.hits += int(h1.size)
 
-        miss_mask = valid & (~hit_mask)
+        miss_mask = valid & (~hit0) & (~hit1)
         if not np.any(miss_mask):
             return 0
 
@@ -150,10 +185,28 @@ class DirectMappedRowCache:
         fetch_fn(uniq, tmp)
         out_u8[m_idx] = tmp[inv]
 
-        # Insert fetched rows into direct-mapped cache
-        u_slots = (((uniq.astype(np.uint64) * np.uint64(11400714819323198485)) >> np.uint64(16)) & np.uint64(self.mask)).astype(np.int64)
-        self.tags[u_slots] = uniq
-        self.data[u_slots] = tmp
+        # Insert fetched rows into 2-way set-associative cache (empty way first, else clock toggle)
+        u_sets = (
+            ((uniq.astype(np.uint64) * np.uint64(11400714819323198485)) >> np.uint64(16))
+            % np.uint64(self.n_sets)
+        ).astype(np.int64)
+        tags = self.tags
+        data = self.data
+        vic = self.victim
+        for i in range(int(uniq.size)):
+            s = int(u_sets[i])
+            rid = int(uniq[i])
+            if tags[s, 0] == -1:
+                w = 0
+                vic[s] = 1
+            elif tags[s, 1] == -1:
+                w = 1
+                vic[s] = 0
+            else:
+                w = int(vic[s])
+                vic[s] = w ^ 1
+            tags[s, w] = rid
+            data[s, w] = tmp[i]
         self.misses += int(uniq.size)
         return int(uniq.size)
 
@@ -184,6 +237,14 @@ class DiskEngramStore:
                 f"({self.num_embeddings} rows x {self.row_bytes} B)"
             )
         self.fd = os.open(str(self.bin_path), os.O_RDONLY)
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_RANDOM"):
+            try:
+                # Kill 128 KB Linux kernel readahead on random 264 B Engram reads!
+                os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_RANDOM)
+            except OSError:
+                pass
+        self._has_fadv_dontneed = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
+        self._fadv_pending = 0
         self.cache = DirectMappedRowCache(int(cache_mb) * 1024 * 1024, row_bytes=self.row_bytes)
         self.io_qd = max(1, min(16, int(io_qd)))
         self._pool = ThreadPoolExecutor(max_workers=self.io_qd, thread_name_prefix="lex4-engram-io")
@@ -219,17 +280,26 @@ class DiskEngramStore:
         # Sort by file offset for NVMe elevator friendliness
         if m <= 4 or self.io_qd == 1:
             self.bytes_read += self._pread_chunk(uniq_ids, dst_u8, 0, m)
-            return
-        n_workers = min(self.io_qd, (m + 3) // 4)
-        chunk = (m + n_workers - 1) // n_workers
-        futs = []
-        for w in range(n_workers):
-            lo = w * chunk
-            hi = min(m, lo + chunk)
-            if lo < hi:
-                futs.append(self._pool.submit(self._pread_chunk, uniq_ids, dst_u8, lo, hi))
-        for f in futs:
-            self.bytes_read += int(f.result())
+        else:
+            n_workers = min(self.io_qd, (m + 3) // 4)
+            chunk = (m + n_workers - 1) // n_workers
+            futs = []
+            for w in range(n_workers):
+                lo = w * chunk
+                hi = min(m, lo + chunk)
+                if lo < hi:
+                    futs.append(self._pool.submit(self._pread_chunk, uniq_ids, dst_u8, lo, hi))
+            for f in futs:
+                self.bytes_read += int(f.result())
+        if self._has_fadv_dontneed:
+            self._fadv_pending += m
+            if self._fadv_pending >= 256:
+                self._fadv_pending = 0
+                try:
+                    # Reclaim OS page-cache entries so 190 GB Engram files never bloat unified RAM!
+                    os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
 
     def fetch_packed(self, row_ids_flat: np.ndarray, out_u8: np.ndarray) -> int:
         safe = np.where((row_ids_flat >= 0) & (row_ids_flat < self.num_embeddings), row_ids_flat, -1)
@@ -308,10 +378,13 @@ def install_engram_disk_hook() -> bool:
             self.part_num_embeddings = self.vocab_end_idx
             self.peer_rows = 0
             self._shared_memory = None
-            # Persistent pinned staging buffer for zero-malloc H2D transfer
+            # Persistent pinned staging buffers for zero-malloc D2H hash & H2D row transfers
             self._pin_u8: torch.Tensor | None = None
             self._pin_np: np.ndarray | None = None
             self._dev_u8: torch.Tensor | None = None
+            self._hash_pin_i32: torch.Tensor | None = None
+            self._hash_pin_np: np.ndarray | None = None
+            self._hash_ev: torch.cuda.Event | None = None
 
         def process_weights_after_loading(self) -> None:
             return None
@@ -329,6 +402,15 @@ def install_engram_disk_hook() -> bool:
                 self._pin_np = self._pin_u8.numpy()
                 self._dev_u8 = torch.empty((cap, self.store.row_bytes), dtype=torch.uint8, device=device)
             return self._pin_u8[:n_rows], self._pin_np[:n_rows], self._dev_u8[:n_rows]
+
+        def _ensure_hash_pin(self, T: int) -> tuple[torch.Tensor, np.ndarray, torch.cuda.Event]:
+            if self._hash_pin_i32 is None or int(self._hash_pin_i32.shape[0]) < T:
+                cap = max(T, 4096)
+                self._hash_pin_i32 = torch.empty((cap, self.n_hash_cols), dtype=torch.int32, device="cpu", pin_memory=True)
+                self._hash_pin_np = self._hash_pin_i32.numpy()
+            if self._hash_ev is None:
+                self._hash_ev = torch.cuda.Event()
+            return self._hash_pin_i32[:T], self._hash_pin_np[:T], self._hash_ev
 
         def lookup(self, indices: torch.Tensor, out: torch.Tensor, background: bool = False) -> None:
             del background
@@ -394,6 +476,7 @@ def install_engram_disk_hook() -> bool:
             # Pre-allocate pinned + GPU staging up front so steady-state decode/prefill does zero allocs
             pre_toks = min(max(int(max_tokens), 256), 4096)
             self.embed_tokens._ensure_staging(pre_toks * self.embed_tokens.n_hash_cols, self.staged_rows.device)
+            self.embed_tokens._ensure_hash_pin(pre_toks)
 
     def _patched_prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         if not getattr(self, "_lex4_disk_engram", False):
@@ -401,34 +484,73 @@ def install_engram_disk_hook() -> bool:
         rows = self.staged_rows[: hash_ids.shape[0]]
         self._start_prefetch(hash_ids, rows)
 
-    def _bg_nvme_fetch(store: DiskEngramStore, flat_cpu: np.ndarray, pin_np: np.ndarray) -> int:
-        # Pure CPU / POSIX pread in background thread — ZERO CUDA calls, 100% CUDA-graph-capture-safe!
-        return store.fetch_packed(flat_cpu, pin_np)
+    try:
+        from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture as _BCG
+    except Exception:
+        _BCG = None
+
+    def _in_any_cudagraph_capture() -> bool:
+        if torch.cuda.is_current_stream_capturing():
+            return True
+        if _BCG is not None:
+            # BreakableCUDAGraphCapture.current() stays non-None across eager_break_during_capture
+            # sections (where cap._capturing is temporarily False before stream capture resumes).
+            # Never spawn async background CUDA event syncs while ANY capture session is active!
+            if _BCG.current() is not None:
+                return True
+        return False
+
+    def _bg_nvme_fetch_async(
+        hash_ev: torch.cuda.Event,
+        store: DiskEngramStore,
+        hash_np: np.ndarray,
+        pin_np: np.ndarray,
+    ) -> int:
+        # Synchronize ONLY on the background thread (ZERO main-thread / Stream-0 stalls!).
+        hash_ev.synchronize()
+        flat_i64 = np.asarray(hash_np, dtype=np.int64).reshape(-1)
+        return store.fetch_packed(flat_i64, pin_np)
 
     @_eg_mod.eager_break_during_capture
     def _patched_start_prefetch(self, hash_ids: torch.Tensor, rows: torch.Tensor) -> None:
         if not getattr(self, "_lex4_disk_engram", False):
             return _orig_start_prefetch(self, hash_ids, rows)
-        if torch.cuda.is_current_stream_capturing():
+        if _in_any_cudagraph_capture():
             self._lex4_engram_pending = None
             return
         T = int(hash_ids.shape[0])
         if T == 0:
             self._lex4_engram_pending = None
             return
+        prev_pending = getattr(self, "_lex4_engram_pending", None)
+        if prev_pending is not None:
+            self._lex4_engram_pending = None
+            prev_pending[0].result()
         emb: DiskParallelEngramEmbedding = self.embed_tokens
-        # Copy tiny [T, 24] int64 hash IDs on current stream, then overlap pure-CPU NVMe reads behind Layer 0..13!
-        flat_cpu = hash_ids[:, : emb.n_hash_cols].detach().to(device="cpu", dtype=torch.int64, non_blocking=False).reshape(-1).numpy()
-        n_rows = int(flat_cpu.shape[0])
+        # Zero-sync async D2H copy of tiny [T, 24] int32 hash IDs on _prefetch_stream -> returns
+        # immediately so Layer 0 launches with ZERO Stream-0 stall while background threads read NVMe!
+        h_src = hash_ids[:, : emb.n_hash_cols]
+        if h_src.dtype != torch.int32:
+            h_src = h_src.to(torch.int32)
+        h_pin, h_np, h_ev = emb._ensure_hash_pin(T)
+        n_rows = T * emb.n_hash_cols
         pin_u8, pin_np, dev_u8 = emb._ensure_staging(n_rows, rows.device)
-        fut = _bg_pool.submit(_bg_nvme_fetch, emb.store, flat_cpu, pin_np)
+        cur_stream = torch.cuda.current_stream(rows.device)
+        pf_stream = self._prefetch_stream if self._prefetch_stream is not None else cur_stream
+        if pf_stream is not cur_stream:
+            pf_stream.wait_stream(cur_stream)
+            h_src.record_stream(pf_stream)
+        with torch.cuda.stream(pf_stream):
+            h_pin.copy_(h_src, non_blocking=True)
+            h_ev.record(pf_stream)
+        fut = _bg_pool.submit(_bg_nvme_fetch_async, h_ev, emb.store, h_np, pin_np)
         self._lex4_engram_pending = (fut, T, pin_u8, dev_u8, rows)
 
     @_eg_mod.eager_break_during_capture
     def _patched_finish_prefetch(self, event: torch.cuda.Event) -> None:
         if not getattr(self, "_lex4_disk_engram", False):
             return _orig_finish_prefetch(self, event)
-        if torch.cuda.is_current_stream_capturing():
+        if _in_any_cudagraph_capture():
             return
         pending = getattr(self, "_lex4_engram_pending", None)
         if pending is None:

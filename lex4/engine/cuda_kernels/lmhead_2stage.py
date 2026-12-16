@@ -96,7 +96,7 @@ v47_quant_bf16_to_i8_sum_kernel(
 }
 
 template <int M_MAX>
-__global__ void __launch_bounds__(256, 1)
+__global__ void __launch_bounds__(256, 2)
 v47_lmhead_2bit_screen_dp4a_kernel(
     const int8_t*  __restrict__ x_i8,      // [M, K]
     const float*   __restrict__ x_sc,      // [M]
@@ -109,7 +109,7 @@ v47_lmhead_2bit_screen_dp4a_kernel(
     int M, int V, int K, int n_blks, int stride_cand, float margin)
 {
     constexpr int ROWS_PER_CTA = 256;
-    constexpr int TOP_PER_BLK  = 4;
+    constexpr int TOP_PER_BLK  = 8;  // 1 winner per warp (32 rows), ZERO barriers!
     const int cta  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;       // 0..7
@@ -135,8 +135,6 @@ v47_lmhead_2bit_screen_dp4a_kernel(
     }
 
     __shared__ float smem_scores[M_MAX][ROWS_PER_CTA];
-    __shared__ float smem_wval[8];
-    __shared__ int   smem_widx[8];
 
     const int v_base = cta * ROWS_PER_CTA;
 
@@ -205,15 +203,17 @@ v47_lmhead_2bit_screen_dp4a_kernel(
     }
     __syncthreads();
 
-    // Coalesced 256-thread write of shifted Pass-1 logits + top-4 extraction per row m
+    // Coalesced 256-thread write of Pass-1 logits + ZERO-BARRIER per-warp top-1 extraction!
+    // Writing unshifted scores (margin == 0) preserves the softmax tail partition sum Z at T > 0.
     const int v_tid = v_base + tid;
-    for (int m = 0; m < M; ++m) {
-        if (v_tid < V) {
-            out_bf16[(int64_t)m * V + v_tid] = __float2bfloat16(smem_scores[m][tid] - margin);
-        }
-        for (int k = 0; k < TOP_PER_BLK; ++k) {
+    #pragma unroll
+    for (int m = 0; m < M_MAX; ++m) {
+        if (m < M) {
             float val = smem_scores[m][tid];
-            int   idx = tid;
+            if (v_tid < V) {
+                out_bf16[(int64_t)m * V + v_tid] = __float2bfloat16(val - margin);
+            }
+            int idx = tid;
             #pragma unroll
             for (int off = 16; off >= 1; off >>= 1) {
                 float ov = __shfl_xor_sync(0xFFFFFFFFu, val, off);
@@ -221,23 +221,10 @@ v47_lmhead_2bit_screen_dp4a_kernel(
                 if (ov > val) { val = ov; idx = oi; }
             }
             if (lane == 0) {
-                smem_wval[warp] = val;
-                smem_widx[warp] = idx;
+                const int64_t out_off = (int64_t)m * stride_cand + cta * TOP_PER_BLK + warp;
+                blk_val[out_off] = val;
+                blk_idx[out_off] = v_base + idx;
             }
-            __syncthreads();
-            if (tid == 0) {
-                float bv = smem_wval[0];
-                int   bi = smem_widx[0];
-                #pragma unroll
-                for (int w = 1; w < 8; ++w) {
-                    if (smem_wval[w] > bv) { bv = smem_wval[w]; bi = smem_widx[w]; }
-                }
-                const int64_t out_off = (int64_t)m * stride_cand + cta * TOP_PER_BLK + k;
-                blk_val[out_off] = bv;
-                blk_idx[out_off] = v_base + bi;
-                smem_scores[m][bi] = -1e30f;
-            }
-            __syncthreads();
         }
     }
 }
@@ -401,7 +388,7 @@ void v47_lmhead_2stage_exact(
     TORCH_CHECK(M <= 16, "v47_lmhead_2stage_exact supports M <= 16, got ", M);
     TORCH_CHECK(K % 64 == 0 && K <= 8192, "v47_lmhead_2stage_exact requires K % 64 == 0 and K <= 8192, got ", K);
     const int n_blks  = (V + 255) / 256;
-    const int n_cands = n_blks * 4;
+    const int n_cands = n_blks * 8;
     const int stride_cand = static_cast<int>(blk_val.stride(0));
     TORCH_CHECK(blk_val.size(1) >= n_cands && blk_idx.size(1) >= n_cands && blk_idx.stride(0) == stride_cand,
                 "v47_lmhead_2stage_exact scratch too small or stride mismatch");
@@ -424,15 +411,21 @@ void v47_lmhead_2stage_exact(
     // Stage 1: BF16 -> INT8 + per-row scale + per-row int32 sum
     v47_quant_bf16_to_i8_sum_kernel<<<M, 256, 0, stream>>>(xp, xip, xsp, xsmp, M, K);
 
-    // Stage 2: 2-bit DP4A screen over V rows + CTA top-4 extraction
+    // Stage 2: 2-bit DP4A screen over V rows + zero-barrier per-warp top-1 (8 cands/CTA)
     if (M == 1) {
         v47_lmhead_2bit_screen_dp4a_kernel<1><<<n_blks, 256, 0, stream>>>(
             xip, xsp, xsmp, w2p, w2sp, outp, bvp, bip, M, V, K, n_blks, stride_cand, margin_f);
     } else if (M == 2) {
         v47_lmhead_2bit_screen_dp4a_kernel<2><<<n_blks, 256, 0, stream>>>(
             xip, xsp, xsmp, w2p, w2sp, outp, bvp, bip, M, V, K, n_blks, stride_cand, margin_f);
-    } else if (M <= 4) {
+    } else if (M == 3) {
+        v47_lmhead_2bit_screen_dp4a_kernel<3><<<n_blks, 256, 0, stream>>>(
+            xip, xsp, xsmp, w2p, w2sp, outp, bvp, bip, M, V, K, n_blks, stride_cand, margin_f);
+    } else if (M == 4) {
         v47_lmhead_2bit_screen_dp4a_kernel<4><<<n_blks, 256, 0, stream>>>(
+            xip, xsp, xsmp, w2p, w2sp, outp, bvp, bip, M, V, K, n_blks, stride_cand, margin_f);
+    } else if (M == 5) {
+        v47_lmhead_2bit_screen_dp4a_kernel<5><<<n_blks, 256, 0, stream>>>(
             xip, xsp, xsmp, w2p, w2sp, outp, bvp, bip, M, V, K, n_blks, stride_cand, margin_f);
     } else if (M <= 8) {
         v47_lmhead_2bit_screen_dp4a_kernel<8><<<n_blks, 256, 0, stream>>>(
