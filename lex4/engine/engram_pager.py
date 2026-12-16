@@ -117,9 +117,12 @@ class DirectMappedRowCache:
         if max_bytes <= 0:
             self.n_sets = 0
             self.num_slots = 0
-            self.tags = np.empty((0, 2), dtype=np.int64)
-            self.data = np.empty((0, 2, self.row_bytes), dtype=np.uint8)
-            self.victim = np.empty((0,), dtype=np.uint8)
+            self.tags_t = torch.empty((0, 2), dtype=torch.int64, device="cpu")
+            self.data_t = torch.empty((0, 2, self.row_bytes), dtype=torch.uint8, device="cpu")
+            self.victim_t = torch.empty((0,), dtype=torch.uint8, device="cpu")
+            self.tags = self.tags_t.numpy()
+            self.data = self.data_t.numpy()
+            self.victim = self.victim_t.numpy()
             self.hits = 0
             self.misses = 0
             return
@@ -127,9 +130,12 @@ class DirectMappedRowCache:
         raw_slots = max(2048, int(max_bytes // (self.row_bytes + 9)))
         self.n_sets = max(1024, raw_slots // 2)
         self.num_slots = self.n_sets * 2
-        self.tags = np.full((self.n_sets, 2), -1, dtype=np.int64)
-        self.data = np.empty((self.n_sets, 2, self.row_bytes), dtype=np.uint8)
-        self.victim = np.zeros((self.n_sets,), dtype=np.uint8)
+        self.tags_t = torch.full((self.n_sets, 2), -1, dtype=torch.int64, device="cpu")
+        self.data_t = torch.empty((self.n_sets, 2, self.row_bytes), dtype=torch.uint8, device="cpu")
+        self.victim_t = torch.zeros((self.n_sets,), dtype=torch.uint8, device="cpu")
+        self.tags = self.tags_t.numpy()
+        self.data = self.data_t.numpy()
+        self.victim = self.victim_t.numpy()
         self.hits = 0
         self.misses = 0
 
@@ -245,8 +251,10 @@ class DiskEngramStore:
                 pass
         self._has_fadv_dontneed = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
         self._fadv_pending = 0
+        self._fadv_in_flight = False
+        self._fadv_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lex4-engram-fadv")
         self.cache = DirectMappedRowCache(int(cache_mb) * 1024 * 1024, row_bytes=self.row_bytes)
-        self.io_qd = max(1, min(16, int(io_qd)))
+        self.io_qd = max(1, min(32, int(io_qd)))
         self._pool = ThreadPoolExecutor(max_workers=self.io_qd, thread_name_prefix="lex4-engram-io")
         self._lock = threading.Lock()
         self.bytes_read = 0
@@ -259,6 +267,30 @@ class DiskEngramStore:
                 pass
             self.fd = -1
         self._pool.shutdown(wait=False)
+        self._fadv_pool.shutdown(wait=False)
+
+    def _maybe_fadvise_async(self, n_misses: int) -> None:
+        if not self._has_fadv_dontneed or n_misses <= 0:
+            return
+        self._fadv_pending += int(n_misses)
+        # Reclaim OS page-cache asynchronously off the critical path every 8,192 misses
+        # (~32 MB max transient page cache) so 190 GB Engram files never bloat unified RAM
+        # and POSIX_FADV_DONTNEED XArray walks never stall prefill or decode!
+        if self._fadv_pending >= 8192 and not self._fadv_in_flight:
+            self._fadv_pending = 0
+            self._fadv_in_flight = True
+            fd = self.fd
+
+            def _do_fadv() -> None:
+                try:
+                    if fd >= 0:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+                finally:
+                    self._fadv_in_flight = False
+
+            self._fadv_pool.submit(_do_fadv)
 
     def _pread_chunk(self, row_ids: np.ndarray, dst_u8: np.ndarray, lo: int, hi: int) -> int:
         fd = self.fd
@@ -291,17 +323,34 @@ class DiskEngramStore:
                     futs.append(self._pool.submit(self._pread_chunk, uniq_ids, dst_u8, lo, hi))
             for f in futs:
                 self.bytes_read += int(f.result())
-        if self._has_fadv_dontneed:
-            self._fadv_pending += m
-            if self._fadv_pending >= 256:
-                self._fadv_pending = 0
-                try:
-                    # Reclaim OS page-cache entries so 190 GB Engram files never bloat unified RAM!
-                    os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
+        self._maybe_fadvise_async(m)
 
     def fetch_packed(self, row_ids_flat: np.ndarray, out_u8: np.ndarray) -> int:
+        ext = _get_engram_ext()
+        if ext is not None and hasattr(ext, "v50_engram_lookup_and_pread"):
+            rids_c = np.ascontiguousarray(row_ids_flat, dtype=np.int64)
+            rids_t = torch.from_numpy(rids_c)
+            out_t = torch.from_numpy(out_u8)
+            with self._lock:
+                n_miss = int(
+                    ext.v50_engram_lookup_and_pread(
+                        self.fd,
+                        self.num_embeddings,
+                        rids_t,
+                        out_t,
+                        self.cache.tags_t,
+                        self.cache.data_t,
+                        self.cache.victim_t,
+                        self.row_bytes,
+                        self.io_qd,
+                    )
+                )
+                n_valid = int(np.count_nonzero((rids_c >= 0) & (rids_c < self.num_embeddings)))
+                self.cache.misses += n_miss
+                self.cache.hits += max(0, n_valid - n_miss)
+                self.bytes_read += n_miss * self.row_bytes
+                self._maybe_fadvise_async(n_miss)
+                return n_miss
         safe = np.where((row_ids_flat >= 0) & (row_ids_flat < self.num_embeddings), row_ids_flat, -1)
         with self._lock:
             return self.cache.lookup_and_fill(safe, out_u8, self._fetch_rows)

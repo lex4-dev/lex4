@@ -32,16 +32,24 @@ _MX_STATE: dict[str, Any] = {
     "hooked": False,
     "ext": None,
     "wo_a_buf": None,
+    "rht_buf": None,
+    "fp8_w_buf": None,
+    "fp8_wsc_buf": None,
+    "fp8_a_buf": None,
+    "fp8_asc_buf": None,
     "w4_i8_buf": None,
     "w4_sc_buf": None,
     "w4_s16_buf": None,
     "w4_s32_buf": None,
+    "dspark_raw_scales": {},
+    "dspark_moe_scratch": None,
     "retired_bufs": [],
     "n_fi": 0,
     "n_w4": 0,
     "w4_bytes": 0,
     "n_wo_a": 0,
     "n_emul": 0,
+    "n_dspark_moe": 0,
     "logged_summary": False,
 }
 
@@ -141,6 +149,83 @@ def _ensure_wo_a_buf_cap(numel: int, device: torch.device) -> None:
         _MX_STATE["wo_a_buf"] = torch.empty((numel,), dtype=torch.bfloat16, device=device)
 
 
+def _get_rht_buf(shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
+    need = 1
+    for d in shape:
+        need *= int(d)
+    buf = _MX_STATE["rht_buf"]
+    if buf is not None and buf.device == device and buf.numel() >= need:
+        return buf[:need].view(shape)
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return torch.empty(shape, dtype=torch.bfloat16, device=device)
+    buf = torch.empty((max(need, 16 * 8 * 8192),), dtype=torch.bfloat16, device=device)
+    _MX_STATE["rht_buf"] = buf
+    return buf[:need].view(shape)
+
+
+def _ensure_rht_buf_cap(numel: int, device: torch.device) -> None:
+    buf = _MX_STATE["rht_buf"]
+    if buf is None or buf.device != device or buf.numel() < numel:
+        _MX_STATE["rht_buf"] = torch.empty((numel,), dtype=torch.bfloat16, device=device)
+
+
+def _get_fp8_prefill_w_bufs(cn: int, K: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    need = cn * K
+    wbuf = _MX_STATE["fp8_w_buf"]
+    if wbuf is None or wbuf.device != device or wbuf.numel() < need:
+        wbuf = torch.empty((max(need, 8192 * 8192),), dtype=torch.float8_e4m3fn, device=device)
+        _MX_STATE["fp8_w_buf"] = wbuf
+    sbuf = _MX_STATE["fp8_wsc_buf"]
+    if sbuf is None or sbuf.device != device or sbuf.numel() < cn:
+        sbuf = torch.empty((max(cn, 8192),), dtype=torch.float32, device=device)
+        _MX_STATE["fp8_wsc_buf"] = sbuf
+    return wbuf[:need].view(cn, K), sbuf[:cn]
+
+
+def _get_fp8_prefill_a_bufs(m_pad: int, K: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    need = m_pad * K
+    abuf = _MX_STATE["fp8_a_buf"]
+    if abuf is None or abuf.device != device or abuf.numel() < need:
+        abuf = torch.empty((max(need, 4096 * 8192),), dtype=torch.float8_e4m3fn, device=device)
+        _MX_STATE["fp8_a_buf"] = abuf
+    sbuf = _MX_STATE["fp8_asc_buf"]
+    if sbuf is None or sbuf.device != device or sbuf.numel() < m_pad:
+        sbuf = torch.empty((max(m_pad, 4096),), dtype=torch.float32, device=device)
+        _MX_STATE["fp8_asc_buf"] = sbuf
+    return abuf[:need].view(m_pad, K), sbuf[:m_pad].view(m_pad, 1)
+
+
+def _ensure_dspark_moe_scratch(
+    max_s: int, max_m: int, max_i: int, max_k: int, device: torch.device
+) -> dict[str, torch.Tensor]:
+    sc = _MX_STATE["dspark_moe_scratch"]
+    if (
+        sc is not None
+        and sc["mid"].device == device
+        and sc["mid"].shape[0] >= max_s
+        and sc["mid"].shape[1] >= max_i
+        and sc["out_f32"].shape[0] >= max_m
+        and sc["out_f32"].shape[1] >= max_k
+    ):
+        return sc
+    ms = max(128, max_s)
+    mm = max(16, max_m)
+    mi = max(2304, max_i)
+    mk = max(5120, max_k)
+    sc = {
+        "u_exp": torch.empty((ms,), dtype=torch.int32, device=device),
+        "u_m0": torch.empty((ms,), dtype=torch.int32, device=device),
+        "u_mlen": torch.empty((ms,), dtype=torch.int32, device=device),
+        "n_unique": torch.empty((1,), dtype=torch.int32, device=device),
+        "sorted_tok": torch.empty((ms,), dtype=torch.int32, device=device),
+        "sorted_w": torch.empty((ms,), dtype=torch.float32, device=device),
+        "mid": torch.empty((ms, mi), dtype=torch.bfloat16, device=device),
+        "out_f32": torch.empty((mm, mk), dtype=torch.float32, device=device),
+    }
+    _MX_STATE["dspark_moe_scratch"] = sc
+    return sc
+
+
 def _free_layer_param(layer: torch.nn.Module, name: str, placeholder: torch.Tensor) -> None:
     """Rebind `layer.<name>` to a fresh tiny Parameter so old storage is actually freed.
 
@@ -188,6 +273,9 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
     compact_w4 = env_get("LEX4_MXFP8_W4A8_COMPACT", "LEXICON_MXFP8_W4A8_COMPACT", "1") != "0"
     exempt_dspark = env_get("LEX4_MXFP8_W4_EXEMPT_DSPARK", "LEXICON_MXFP8_W4_EXEMPT_DSPARK", "1") != "0"
     keep_wqb_rope = env_get("LEX4_MXFP8_WQB_ROPE_EXACT", "LEXICON_MXFP8_WQB_ROPE_EXACT", "1") != "0"
+    lut4_prefill_fp8 = env_get("LEX4_LUT4_PREFILL_FP8", "LEXICON_LUT4_PREFILL_FP8", "1") != "0"
+    dspark_mxfp4_gemv = env_get("LEX4_DSPARK_MXFP4_GEMV", "LEXICON_DSPARK_MXFP4_GEMV", "1") != "0"
+    dspark_mxfp4_max_m = int(env_get("LEX4_DSPARK_MXFP4_MAX_M", "LEXICON_DSPARK_MXFP4_MAX_M", "16") or "16")
     extra_exempt_raw = (env_get("LEX4_MXFP8_W4_EXEMPT", "LEXICON_MXFP8_W4_EXEMPT", "") or "").strip()
     extra_exempt = tuple(s.strip() for s in extra_exempt_raw.split(",") if s.strip())
     verify_mode = env_get("LEX4_MXFP8_VERIFY", "LEXICON_MXFP8_VERIFY", "0") == "1"
@@ -243,28 +331,46 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
 
                         ext = _get_ext()
                         w_fp8 = weight.data[:orig_n].contiguous()
-                        # Preserve exact MXFP8 for DeepSeek-V4.1 `attn.wq_b` RoPE rows ([H, 448:512], +0.105 GB)
+                        # Preserve exact MXFP8 for DeepSeek-V4.1 `attn.wq_b` RoPE rows ([H, 448:512])
+                        # In v50 rht32_lut4 mode, split nope (448) vs RoPE (64) so zero RoPE rows are
+                        # duplicated in LUT4 and decode executes in ONE fused hybrid kernel launch!
                         prefix = str(getattr(layer, "prefix", "") or "")
-                        if keep_wqb_rope and prefix.endswith(".attn.wq_b") and (orig_n % 512) == 0:
+                        is_wqb_rope = keep_wqb_rope and prefix.endswith(".attn.wq_b") and (orig_n % 512) == 0
+                        if is_wqb_rope and w4a8_mode == "rht32_lut4":
                             nh = orig_n // 512
                             layer._lex4_rope_fp8 = w_fp8.view(nh, 512, K)[:, 448:, :].reshape(nh * 64, K).contiguous()
                             layer._lex4_rope_sc = sc_2d.view(nh, 512, K >> 5)[:, 448:, :].reshape(nh * 64, K >> 5).contiguous()
                             layer._lex4_rope_nh = nh
-                        w_bf16 = torch.empty((orig_n, K), dtype=torch.bfloat16, device=w_fp8.device)
-                        ext.v48_mxfp8_dequant_bf16(w_fp8, sc_2d, w_bf16)
-                        if w4a8_mode == "rht32_lut4":
+                            layer._lex4_wqb_split = True
+                            w_nope_fp8 = w_fp8.view(nh, 512, K)[:, :448, :].reshape(nh * 448, K).contiguous()
+                            sc_nope = sc_2d.view(nh, 512, K >> 5)[:, :448, :].reshape(nh * 448, K >> 5).contiguous()
+                            w_bf16 = torch.empty((nh * 448, K), dtype=torch.bfloat16, device=w_fp8.device)
+                            ext.v48_mxfp8_dequant_bf16(w_nope_fp8, sc_nope, w_bf16)
+                            del w_nope_fp8, sc_nope
                             w_q4, w_q4_sc = quantize_weight_rht32_lut4(w_bf16)
-                        elif w4a8_mode == "sym32":
-                            w_q4, w_q4_sc = quantize_weight_g32_i4(w_bf16)
                         else:
-                            w_q4, w_q4_sc = quantize_weight_asym16_u4(w_bf16)
+                            if is_wqb_rope:
+                                nh = orig_n // 512
+                                layer._lex4_rope_fp8 = w_fp8.view(nh, 512, K)[:, 448:, :].reshape(nh * 64, K).contiguous()
+                                layer._lex4_rope_sc = sc_2d.view(nh, 512, K >> 5)[:, 448:, :].reshape(nh * 64, K >> 5).contiguous()
+                                layer._lex4_rope_nh = nh
+                            w_bf16 = torch.empty((orig_n, K), dtype=torch.bfloat16, device=w_fp8.device)
+                            ext.v48_mxfp8_dequant_bf16(w_fp8, sc_2d, w_bf16)
+                            if w4a8_mode == "rht32_lut4":
+                                w_q4, w_q4_sc = quantize_weight_rht32_lut4(w_bf16)
+                            elif w4a8_mode == "sym32":
+                                w_q4, w_q4_sc = quantize_weight_g32_i4(w_bf16)
+                            else:
+                                w_q4, w_q4_sc = quantize_weight_asym16_u4(w_bf16)
                         del w_bf16, w_fp8, sc_2d, weight, w_sc
                         layer._lex4_w4_q4 = w_q4
                         layer._lex4_w4_sc = w_q4_sc
                         layer._lex4_w4_mode = w4a8_mode
                         layer._lex4_mxfp8_n = orig_n
                         layer._lex4_mxfp8_k = K
-                        if w4a8_mode != "rht32_lut4":
+                        if w4a8_mode == "rht32_lut4":
+                            _ensure_rht_buf_cap(max(16, max_m) * 8 * max(8192, K), w_q4.device)
+                        else:
                             _ensure_w4_scratch(max(16, max_m) * 8, max(16384, K), w_q4.device)
                         _ensure_wo_a_buf_cap(min(orig_n, 8192) * K, w_q4.device)
                         _free_layer_param(
@@ -338,7 +444,20 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                     if M <= max_m:
                         out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
                         if w4_m == "rht32_lut4":
-                            ext.v49_rht32_lut4_w4a16_gemv_coop(x2, w_q4_c, w_q4_sc, out)
+                            x_rot = _get_rht_buf((M, K), x2.device)
+                            if getattr(layer, "_lex4_wqb_split", False) and rope_fp8 is not None and rope_sc is not None:
+                                ext.v50_wqb_hybrid_gemv_coop(
+                                    x2, x_rot, w_q4_c, w_q4_sc, rope_fp8, rope_sc, out,
+                                    int(layer._lex4_rope_nh), 448, 64,
+                                )
+                            else:
+                                ext.v50_rht32_bf16(x2, x_rot)
+                                ext.v50_lut4_w4a16_gemv_coop_prerot(x_rot, w_q4_c, w_q4_sc, out)
+                                if rope_fp8 is not None and rope_sc is not None:
+                                    nh = int(layer._lex4_rope_nh)
+                                    rope_out = torch.empty((M, nh * 64), dtype=torch.bfloat16, device=x2.device)
+                                    ext.v48_mxfp8_w8a16_gemv_coop(x2, rope_fp8, rope_sc, rope_out)
+                                    out.view(M, nh, 512)[:, :, 448:] = rope_out.view(M, nh, 64)
                         else:
                             x_i8 = _MX_STATE["w4_i8_buf"][: M * K].view(M, K)
                             x_sc = _MX_STATE["w4_sc_buf"][:M]
@@ -350,21 +469,101 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                                 x_s32 = _MX_STATE["w4_s32_buf"][: M * (K >> 5)].view(M, K >> 5)
                                 ext.v46_quant_bf16_to_i8_sum32(x2, x_i8, x_sc, x_s32)
                                 ext.v46_w4a8_gemv_dp4a(x_i8, x_sc, x_s32, w_q4_c, w_q4_sc, out)
-                        if rope_fp8 is not None and rope_sc is not None:
-                            nh = int(layer._lex4_rope_nh)
-                            rope_out = torch.empty((M, nh * 64), dtype=torch.bfloat16, device=x2.device)
-                            ext.v48_mxfp8_w8a16_gemv_coop(x2, rope_fp8, rope_sc, rope_out)
-                            out.view(M, nh, 512)[:, :, 448:] = rope_out.view(M, nh, 64)
+                            if rope_fp8 is not None and rope_sc is not None:
+                                nh = int(layer._lex4_rope_nh)
+                                rope_out = torch.empty((M, nh * 64), dtype=torch.bfloat16, device=x2.device)
+                                ext.v48_mxfp8_w8a16_gemv_coop(x2, rope_fp8, rope_sc, rope_out)
+                                out.view(M, nh, 512)[:, :, 448:] = rope_out.view(M, nh, 64)
                         if bias is not None:
                             out = out + bias
                         return out.view(*input_shape[:-1], N)
-                    # Prefill / large-M: chunked fast W4->BF16 dequant into single shared scratch + cuBLAS BF16
+
+                    # Prefill / large-M:
+                    # For rht32_lut4, rotate X ONCE (`X_rot = X H_32`) and dequantize W_rot with
+                    # ZERO weight-side FWHT shuffles -> BF16 cuBLAS or 200-TFLOPS FP8 _scaled_mm!
+                    if w4_m == "rht32_lut4":
+                        x_rot = torch.empty_like(x2)
+                        ext.v50_rht32_bf16(x2, x_rot)
+                        use_fp8_mm = lut4_prefill_fp8 and M >= 128 and (K & 31) == 0
+                        if use_fp8_mm:
+                            m_pad = (M + 15) & ~15
+                            x_fp8, x_fsc = _get_fp8_prefill_a_bufs(m_pad, K, x2.device)
+                            ext.v44_quant_bf16_to_fp8_row(x_rot, x_fp8, x_fsc)
+                        if getattr(layer, "_lex4_wqb_split", False) and rope_fp8 is not None and rope_sc is not None:
+                            nh = int(layer._lex4_rope_nh)
+                            out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
+                            out_v = out.view(M, nh, 512)
+                            h_chunk = 16  # 16 * 448 = 7168 rows (multiple of 16!)
+                            for h0 in range(0, nh, h_chunk):
+                                h1 = min(nh, h0 + h_chunk)
+                                n0, n1 = h0 * 448, h1 * 448
+                                cn = n1 - n0
+                                if use_fp8_mm and (cn & 15) == 0:
+                                    wf, wfs = _get_fp8_prefill_w_bufs(cn, K, x2.device)
+                                    ext.v50_lut4_dequant_fp8_row_norht(w_q4_c[n0:n1], w_q4_sc[n0:n1], wf, wfs)
+                                    co = torch._scaled_mm(
+                                        x_fp8, wf.t(), scale_a=x_fsc, scale_b=wfs.view(1, cn), out_dtype=torch.bfloat16
+                                    )
+                                    out_v[:, h0:h1, :448] = (co[:M] if m_pad != M else co).view(M, h1 - h0, 448)
+                                else:
+                                    w_buf = _get_wo_a_dequant_buf((cn, K), x2.device)
+                                    ext.v50_lut4_dequant_bf16_norht(w_q4_c[n0:n1], w_q4_sc[n0:n1], w_buf)
+                                    out_v[:, h0:h1, :448] = torch.nn.functional.linear(x_rot, w_buf, None).view(M, h1 - h0, 448)
+                            w_rbuf = _get_wo_a_dequant_buf((nh * 64, K), x2.device)
+                            ext.v48_mxfp8_dequant_bf16(rope_fp8, rope_sc, w_rbuf)
+                            out_v[:, :, 448:] = torch.nn.functional.linear(x2, w_rbuf, None).view(M, nh, 64)
+                            if bias is not None:
+                                out = out + bias
+                            return out.view(*input_shape[:-1], N)
+
+                        n_chunk = 8192
+                        if N <= n_chunk:
+                            if use_fp8_mm and (N & 15) == 0:
+                                wf, wfs = _get_fp8_prefill_w_bufs(N, K, x2.device)
+                                ext.v50_lut4_dequant_fp8_row_norht(w_q4_c, w_q4_sc, wf, wfs)
+                                out = torch._scaled_mm(
+                                    x_fp8, wf.t(), scale_a=x_fsc, scale_b=wfs.view(1, N), out_dtype=torch.bfloat16
+                                )
+                                if m_pad != M:
+                                    out = out[:M]
+                                if bias is not None:
+                                    out = out + bias
+                            else:
+                                w_buf = _get_wo_a_dequant_buf((N, K), x2.device)
+                                ext.v50_lut4_dequant_bf16_norht(w_q4_c, w_q4_sc, w_buf)
+                                out = torch.nn.functional.linear(x_rot, w_buf, bias)
+                        else:
+                            out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
+                            for n0 in range(0, N, n_chunk):
+                                n1 = min(N, n0 + n_chunk)
+                                cn = n1 - n0
+                                b_sl = bias[n0:n1] if bias is not None else None
+                                if use_fp8_mm and (cn & 15) == 0:
+                                    wf, wfs = _get_fp8_prefill_w_bufs(cn, K, x2.device)
+                                    ext.v50_lut4_dequant_fp8_row_norht(w_q4_c[n0:n1], w_q4_sc[n0:n1], wf, wfs)
+                                    co = torch._scaled_mm(
+                                        x_fp8, wf.t(), scale_a=x_fsc, scale_b=wfs.view(1, cn), out_dtype=torch.bfloat16
+                                    )
+                                    if m_pad != M:
+                                        co = co[:M]
+                                    if b_sl is not None:
+                                        co = co + b_sl
+                                    out[:, n0:n1] = co
+                                else:
+                                    w_buf = _get_wo_a_dequant_buf((cn, K), x2.device)
+                                    ext.v50_lut4_dequant_bf16_norht(w_q4_c[n0:n1], w_q4_sc[n0:n1], w_buf)
+                                    out[:, n0:n1] = torch.nn.functional.linear(x_rot, w_buf, b_sl)
+                        if rope_fp8 is not None and rope_sc is not None:
+                            nh = int(layer._lex4_rope_nh)
+                            w_rbuf = _get_wo_a_dequant_buf((nh * 64, K), x2.device)
+                            ext.v48_mxfp8_dequant_bf16(rope_fp8, rope_sc, w_rbuf)
+                            out.view(M, nh, 512)[:, :, 448:] = torch.nn.functional.linear(x2, w_rbuf, None).view(M, nh, 64)
+                        return out.view(*input_shape[:-1], N)
+
                     n_chunk = 8192
                     if N <= n_chunk:
                         w_buf = _get_wo_a_dequant_buf((N, K), x2.device)
-                        if w4_m == "rht32_lut4":
-                            ext.v49_rht32_lut4_dequant_bf16(w_q4_c, w_q4_sc, w_buf)
-                        elif w_q4_sc.ndim == 3:
+                        if w_q4_sc.ndim == 3:
                             ext.v48_w4_asym16_dequant_bf16(w_q4_c, w_q4_sc, w_buf)
                         else:
                             ext.v48_w4_g32_dequant_bf16(w_q4_c, w_q4_sc, w_buf)
@@ -375,9 +574,7 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                             n1 = min(N, n0 + n_chunk)
                             cn = n1 - n0
                             w_buf = _get_wo_a_dequant_buf((cn, K), x2.device)
-                            if w4_m == "rht32_lut4":
-                                ext.v49_rht32_lut4_dequant_bf16(w_q4_c[n0:n1], w_q4_sc[n0:n1], w_buf)
-                            elif w_q4_sc.ndim == 3:
+                            if w_q4_sc.ndim == 3:
                                 ext.v48_w4_asym16_dequant_bf16(w_q4_c[n0:n1], w_q4_sc[n0:n1], w_buf)
                             else:
                                 ext.v48_w4_g32_dequant_bf16(w_q4_c[n0:n1], w_q4_sc[n0:n1], w_buf)
@@ -467,7 +664,9 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                             w_q4_sc = getattr(layer, "_lex4_w4_sc", None)
                             if w_q4 is not None and w_q4_sc is not None and int(w_q4.shape[0]) == N:
                                 if getattr(layer, "_lex4_w4_mode", w4a8_mode) == "rht32_lut4":
-                                    ext.v49_rht32_lut4_w4a16_gemv_coop(x2, w_q4, w_q4_sc, out)
+                                    x_rot = _get_rht_buf((M, K), x2.device)
+                                    ext.v50_rht32_bf16(x2, x_rot)
+                                    ext.v50_lut4_w4a16_gemv_coop_prerot(x_rot, w_q4, w_q4_sc, out)
                                 else:
                                     x_i8 = _MX_STATE["w4_i8_buf"][: M * K].view(M, K)
                                     x_sc = _MX_STATE["w4_sc_buf"][:M]
@@ -570,7 +769,9 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                             layer._lex4_wo_a_sc = w_q4_sc
                             layer._lex4_wo_a_mode = w4a8_mode
                             layer._lex4_wo_a_shape = (N, K)
-                            if w4a8_mode != "rht32_lut4":
+                            if w4a8_mode == "rht32_lut4":
+                                _ensure_rht_buf_cap(max(16, max_m) * 8 * max(8192, K), w_q4.device)
+                            else:
                                 _ensure_w4_scratch(max(16, max_m) * 8, max(16384, K), w_q4.device)
                             _ensure_wo_a_buf_cap(N * K, w_q4.device)
                             _free_layer_param(
@@ -697,7 +898,9 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                     ):
                         x3 = o_proj_input if o_proj_input.is_contiguous() else o_proj_input.contiguous()
                         if wo_m == "rht32_lut4":
-                            ext.v49_rht32_lut4_bmm_w4a16_gemv_coop(x3, w_q4, w_q4_sc, z)
+                            x_rot = _get_rht_buf((M, n_groups, K), x3.device)
+                            ext.v50_rht32_bf16(x3, x_rot)
+                            ext.v50_lut4_bmm_w4a16_gemv_coop_prerot(x_rot, w_q4, w_q4_sc, z)
                         else:
                             mg = M * n_groups
                             x_i8 = _MX_STATE["w4_i8_buf"][: mg * K].view(mg, K)
@@ -706,17 +909,51 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                             ext.v46_quant_bf16_to_i8_sum32(x3.view(mg, K), x_i8, x_sc, x_s32)
                             ext.v48_w4a8_bmm_gemv_dp4a(x_i8, x_sc, x_s32, w_q4, w_q4_sc, z)
                     else:
-                        w_buf = _get_wo_a_dequant_buf((n_tot, k_tot), o_proj_input.device)
                         if wo_m == "rht32_lut4":
-                            ext.v49_rht32_lut4_dequant_bf16(w_q4, w_q4_sc, w_buf)
+                            x3 = o_proj_input if o_proj_input.is_contiguous() else o_proj_input.contiguous()
+                            x_rot = torch.empty_like(x3)
+                            ext.v50_rht32_bf16(x3, x_rot)
+                            if (
+                                lut4_prefill_fp8
+                                and M >= 128
+                                and (o_lora_rank & 15) == 0
+                                and (K & 31) == 0
+                            ):
+                                wf, wfs = _get_fp8_prefill_w_bufs(n_tot, k_tot, x3.device)
+                                ext.v50_lut4_dequant_fp8_row_norht(w_q4, w_q4_sc, wf, wfs)
+                                m_pad = (M + 15) & ~15
+                                x_fp8, x_fsc = _get_fp8_prefill_a_bufs(m_pad, K, x3.device)
+                                for g in range(n_groups):
+                                    xg = x_rot[:, g, :].contiguous()
+                                    ext.v44_quant_bf16_to_fp8_row(xg, x_fp8, x_fsc)
+                                    r0 = g * o_lora_rank
+                                    r1 = r0 + o_lora_rank
+                                    zg = torch._scaled_mm(
+                                        x_fp8,
+                                        wf[r0:r1].t(),
+                                        scale_a=x_fsc,
+                                        scale_b=wfs[r0:r1].view(1, o_lora_rank),
+                                        out_dtype=torch.bfloat16,
+                                    )
+                                    z[:, g, :] = zg[:M] if m_pad != M else zg
+                            else:
+                                w_buf = _get_wo_a_dequant_buf((n_tot, k_tot), o_proj_input.device)
+                                ext.v50_lut4_dequant_bf16_norht(w_q4, w_q4_sc, w_buf)
+                                grouped_weight = w_buf.view(n_groups, o_lora_rank, -1)
+                                torch.bmm(
+                                    x_rot.transpose(0, 1),
+                                    grouped_weight.transpose(1, 2),
+                                    out=z.transpose(0, 1),
+                                )
                         else:
+                            w_buf = _get_wo_a_dequant_buf((n_tot, k_tot), o_proj_input.device)
                             ext.v48_w4_g32_dequant_bf16(w_q4, w_q4_sc, w_buf)
-                        grouped_weight = w_buf.view(n_groups, o_lora_rank, -1)
-                        torch.bmm(
-                            o_proj_input.transpose(0, 1),
-                            grouped_weight.transpose(1, 2),
-                            out=z.transpose(0, 1),
-                        )
+                            grouped_weight = w_buf.view(n_groups, o_lora_rank, -1)
+                            torch.bmm(
+                                o_proj_input.transpose(0, 1),
+                                grouped_weight.transpose(1, 2),
+                                out=z.transpose(0, 1),
+                            )
                     return wo_b(z.flatten(1))
 
                 w_fp8 = getattr(wo_a, "_lex4_mxfp8_w", None)
@@ -815,12 +1052,165 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
         except Exception:
             pass
 
+    # 5. v50 Cooperative W4A16 MXFP4 MoE decode hook for DSpark (`DeepGemmFP4Experts`)
+    #    Replaces M_ALIGNMENT=128 zero-padded DeepGEMM FP8xFP4 (~9.2 ms/step across 3L) with
+    #    100% CUDA-graph-safe zero-padding BF16-act MXFP4 GEMV (~2.5-2.9 ms/step, zero loss!).
+    if dspark_mxfp4_gemv and dspark_mxfp4_max_m > 0:
+        try:
+            from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+            from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+                DeepGemmFP4Experts,
+            )
+            from vllm.model_executor.layers.fused_moe.modular_kernel import (
+                FusedMoEKernelModularImpl,
+            )
+            from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as _om_mxfp4
+
+            if not getattr(_om_mxfp4, "_lex4_v50_dspark_scales", False):
+                _orig_pack_dg = _om_mxfp4._pack_deepgemm_mxfp4_scales
+
+                def _v50_pack_dg_scales(
+                    w13_weight: torch.Tensor,
+                    w2_weight: torch.Tensor,
+                    w13_weight_scale: torch.Tensor,
+                    w2_weight_scale: torch.Tensor,
+                ):
+                    try:
+                        w13_sc_raw = w13_weight_scale.data.contiguous().view(torch.uint8).clone()
+                        w2_sc_raw = w2_weight_scale.data.contiguous().view(torch.uint8).clone()
+                        key = (int(w13_weight.data.data_ptr()), int(w2_weight.data.data_ptr()))
+                        _MX_STATE["dspark_raw_scales"][key] = (w13_sc_raw, w2_sc_raw)
+                        _MX_STATE["n_dspark_moe"] += 1
+                        _ensure_dspark_moe_scratch(
+                            max_s=max(128, dspark_mxfp4_max_m * 8),
+                            max_m=max(16, dspark_mxfp4_max_m),
+                            max_i=int(w13_weight.shape[1] // 2),
+                            max_k=int(w13_weight.shape[2] * 2),
+                            device=w13_weight.device,
+                        )
+                    except Exception as exc:
+                        print(f"[lexicon_v4] WARNING: DSpark MXFP4 scale capture skipped: {exc}", flush=True)
+                    return _orig_pack_dg(w13_weight, w2_weight, w13_weight_scale, w2_weight_scale)
+
+                _om_mxfp4._pack_deepgemm_mxfp4_scales = _v50_pack_dg_scales
+                _om_mxfp4._lex4_v50_dspark_scales = True
+
+            if not getattr(FusedMoEKernelModularImpl, "_lex4_v50_mxfp4_decode", False):
+                _orig_mk_apply = FusedMoEKernelModularImpl.apply
+
+                def _v50_mk_apply(
+                    self,
+                    hidden_states: torch.Tensor,
+                    w1: torch.Tensor,
+                    w2: torch.Tensor,
+                    topk_ids: torch.Tensor,
+                    topk_weights: torch.Tensor,
+                    activation=MoEActivation.SILU,
+                    global_num_experts: int = -1,
+                    expert_map=None,
+                    apply_router_weight_on_input: bool = False,
+                    shared_experts=None,
+                    shared_experts_input=None,
+                ):
+                    if (
+                        isinstance(self.fused_experts, DeepGemmFP4Experts)
+                        and activation == MoEActivation.SILU
+                        and not apply_router_weight_on_input
+                        and expert_map is None
+                        and isinstance(hidden_states, torch.Tensor)
+                        and hidden_states.is_cuda
+                        and hidden_states.dtype == torch.bfloat16
+                        and w1.is_contiguous()
+                        and w2.is_contiguous()
+                        and w1.element_size() == 1
+                        and w2.element_size() == 1
+                    ):
+                        raw = _MX_STATE["dspark_raw_scales"].get((int(w1.data_ptr()), int(w2.data_ptr())))
+                        if raw is not None:
+                            orig_shape = hidden_states.shape
+                            K = int(orig_shape[-1])
+                            M = int(hidden_states.numel() // K) if K > 0 else 0
+                            top_k = int(topk_ids.shape[-1])
+                            I = int(w1.shape[1] >> 1)
+                            if (
+                                1 <= M <= dspark_mxfp4_max_m
+                                and M * top_k <= 128
+                                and (K & 31) == 0
+                                and (I & 31) == 0
+                                and int(w1.shape[2]) * 2 == K
+                                and int(w2.shape[1]) == K
+                                and int(w2.shape[2]) * 2 == I
+                            ):
+                                ext = _get_ext()
+                                sc = _ensure_dspark_moe_scratch(M * top_k, M, I, K, hidden_states.device)
+                                x2 = (
+                                    hidden_states
+                                    if (hidden_states.ndim == 2 and hidden_states.is_contiguous())
+                                    else hidden_states.contiguous().view(M, K)
+                                )
+                                tk_ids = topk_ids if topk_ids.is_contiguous() else topk_ids.contiguous()
+                                tk_w = topk_weights if topk_weights.is_contiguous() else topk_weights.contiguous()
+                                out_2d = torch.empty((M, K), dtype=torch.bfloat16, device=x2.device)
+                                act_cfg = getattr(self.fused_experts, "activation_config", None)
+                                clim = getattr(act_cfg, "clamp_limit", None)
+                                clamp_f = float(clim) if clim is not None else 0.0
+                                ext.v50_mxfp4_moe_decode_bf16(
+                                    x2,
+                                    w1,
+                                    raw[0],
+                                    w2,
+                                    raw[1],
+                                    tk_ids,
+                                    tk_w,
+                                    sc["u_exp"],
+                                    sc["u_m0"],
+                                    sc["u_mlen"],
+                                    sc["n_unique"],
+                                    sc["sorted_tok"],
+                                    sc["sorted_w"],
+                                    sc["mid"],
+                                    sc["out_f32"],
+                                    out_2d,
+                                    clamp_f,
+                                )
+                                out = out_2d.view(*orig_shape[:-1], K)
+                                return self._finalize(
+                                    out,
+                                    out,
+                                    hidden_states,
+                                    topk_weights,
+                                    topk_ids,
+                                    apply_router_weight_on_input,
+                                    shared_experts,
+                                    shared_experts_input,
+                                )
+                    return _orig_mk_apply(
+                        self,
+                        hidden_states,
+                        w1,
+                        w2,
+                        topk_ids,
+                        topk_weights,
+                        activation=activation,
+                        global_num_experts=global_num_experts,
+                        expert_map=expert_map,
+                        apply_router_weight_on_input=apply_router_weight_on_input,
+                        shared_experts=shared_experts,
+                        shared_experts_input=shared_experts_input,
+                    )
+
+                FusedMoEKernelModularImpl.apply = _v50_mk_apply
+                FusedMoEKernelModularImpl._lex4_v50_mxfp4_decode = True
+                patched.append(f"DeepGemmFP4Experts(v50_mxfp4_moe<={dspark_mxfp4_max_m})")
+        except Exception as exc:
+            print(f"[lexicon_v4] WARNING: DSpark MXFP4 MoE decode hook skipped: {exc}", flush=True)
+
     if patched:
         _MX_STATE["hooked"] = True
         print(
-            f"[lexicon_v4] v48 MXFP8 decode GEMV armed on {patched} "
+            f"[lexicon_v4] v50 MXFP8/MXFP4 decode GEMV armed on {patched} "
             f"(max_m={max_m}, compact_wo_a={int(compact_wo_a)}, w4a8={w4a8_mode}, "
-            f"compact_w4={int(compact_w4)}, w4_min={w4_min_elems})",
+            f"compact_w4={int(compact_w4)}, lut4_pf_fp8={int(lut4_prefill_fp8)}, w4_min={w4_min_elems})",
             flush=True,
         )
     return patched

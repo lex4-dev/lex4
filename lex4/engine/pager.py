@@ -698,7 +698,11 @@ class V4LayerPager:
         # warming so multi-chunk 20K-42K prefills never self-thrash NVMe across 20+ chunks!
         self.prefill_sync_max = int(os.environ.get("LEXICON_V4_PREFILL_SYNC_MAX", "4"))
         self.prefill_long_min_tokens = int(os.environ.get("LEXICON_V4_PREFILL_LONG_MIN_TOKENS", "1024"))
-        self.prefill_long_sync_max = int(os.environ.get("LEXICON_V4_PREFILL_LONG_SYNC_MAX", "4"))
+        self.prefill_long_sync_max = int(
+            os.environ.get("LEX4_PREFILL_LONG_SYNC_MAX")
+            or os.environ.get("LEXICON_V4_PREFILL_LONG_SYNC_MAX")
+            or "4"
+        )
         self.prefill_long_hit_target = float(os.environ.get("LEXICON_V4_PREFILL_LONG_HIT_TARGET", "0.72"))
         self.prefill_max_decay_tokens = float(os.environ.get("LEXICON_V4_PREFILL_MAX_DECAY_TOKENS", "256"))
         self.prefill_async_max = int(os.environ.get("LEXICON_V4_PREFILL_ASYNC_MAX", "8"))
@@ -1140,10 +1144,11 @@ class V4LayerPager:
                 if m < sync_thr:
                     continue
                 t1, t2 = self.alloc.tier_fc1[e], self.alloc.tier_fc2[e]
-                # Score-gated admission on long chunks: only evict if newcomer beats lowest resident score!
+                # Score-gated admission on long chunks: only evict if newcomer strictly beats
+                # lowest resident score (+5% hysteresis prevents chunk-to-chunk ping-pong!).
                 if is_long:
                     min_res = self.alloc.min_evictable_score(t1, t2)
-                    if float(self.alloc.score[e]) < min_res * 0.85:
+                    if float(self.alloc.score[e]) < min_res * 1.05:
                         continue
                 if c1[t1] < self.alloc.n_cache_fc1[t1] and c2[t2] < self.alloc.n_cache_fc2[t2]:
                     sync_pick.append(e)

@@ -25,7 +25,7 @@ from .symvq_legacy import SYMVQ_LEGACY_SRC
 from .trellis_v2_ops import TRELLIS_V2_OPS_SRC
 from .trellis_v3 import TRELLIS_V3_SRC
 
-KERNEL_ABI_VERSION = "mma_v26"
+KERNEL_ABI_VERSION = "mma_v27"
 
 EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v4_mma_forward",
@@ -78,6 +78,15 @@ EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v49_rht32_lut4_w4a16_gemv_coop",
     "v49_rht32_lut4_bmm_w4a16_gemv_coop",
     "v49_rht32_lut4_dequant_bf16",
+    "v50_mxfp4_moe_decode_bf16",
+    "v50_rht32_bf16",
+    "v50_lut4_w4a16_gemv_coop_prerot",
+    "v50_lut4_bmm_w4a16_gemv_coop_prerot",
+    "v50_wqb_hybrid_gemv_coop",
+    "v50_lut4_dequant_bf16_norht",
+    "v50_lut4_dequant_fp8_row_norht",
+    "v50_lmhead_2stage_lossless",
+    "v50_engram_lookup_and_pread",
 )
 
 CPP_DECLARATIONS = """
@@ -355,6 +364,226 @@ void v49_rht32_lut4_bmm_w4a16_gemv_coop(
     torch::Tensor x_bf16, torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor y_bf16);
 
 void v49_rht32_lut4_dequant_bf16(torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor out_bf16);
+
+void v50_mxfp4_moe_decode_bf16(
+    torch::Tensor x_bf16,
+    torch::Tensor w1_u8,
+    torch::Tensor w1_sc_u8,
+    torch::Tensor w2_u8,
+    torch::Tensor w2_sc_u8,
+    torch::Tensor topk_ids,
+    torch::Tensor topk_weights,
+    torch::Tensor u_exp,
+    torch::Tensor u_m0,
+    torch::Tensor u_mlen,
+    torch::Tensor n_unique,
+    torch::Tensor sorted_tok,
+    torch::Tensor sorted_w,
+    torch::Tensor mid_bf16,
+    torch::Tensor out_f32,
+    torch::Tensor out_bf16,
+    double clamp_limit);
+
+void v50_rht32_bf16(torch::Tensor x_in, torch::Tensor x_out);
+
+void v50_lut4_w4a16_gemv_coop_prerot(
+    torch::Tensor x_rot, torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor y_bf16);
+
+void v50_lut4_bmm_w4a16_gemv_coop_prerot(
+    torch::Tensor x_rot, torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor y_bf16);
+
+void v50_wqb_hybrid_gemv_coop(
+    torch::Tensor x_bf16,
+    torch::Tensor x_rot_buf,
+    torch::Tensor w_nope_q4,
+    torch::Tensor w_nope_sc,
+    torch::Tensor w_rope_fp8,
+    torch::Tensor w_rope_sc,
+    torch::Tensor y_bf16,
+    int nh, int nope_dim, int rope_dim);
+
+void v50_lut4_dequant_bf16_norht(torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor out_bf16);
+
+void v50_lut4_dequant_fp8_row_norht(
+    torch::Tensor w_q4, torch::Tensor w_sc, torch::Tensor out_fp8, torch::Tensor out_row_sc);
+
+void v50_lmhead_2stage_lossless(
+    torch::Tensor x_bf16,
+    torch::Tensor x_i8,
+    torch::Tensor x_sc,
+    torch::Tensor x_sum,
+    torch::Tensor w_q2,
+    torch::Tensor w_q2_sc,
+    torch::Tensor w_i8,
+    torch::Tensor w_i8_sc,
+    torch::Tensor row_max_ord,
+    torch::Tensor band_cnts,
+    torch::Tensor band_ids,
+    torch::Tensor out_bf16,
+    int k_max,
+    double d0, double d1, double d2, double d3);
+
+int64_t v50_engram_lookup_and_pread(
+    int fd,
+    int64_t num_embeddings,
+    torch::Tensor row_ids_i64,
+    torch::Tensor out_u8,
+    torch::Tensor tags_i64,
+    torch::Tensor cache_u8,
+    torch::Tensor victim_u8,
+    int row_bytes,
+    int n_threads);
+"""
+
+ENGRAM_HOST_CPP_SRC = r"""
+#include <torch/extension.h>
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <stdexcept>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+int64_t v50_engram_lookup_and_pread(
+    int fd,
+    int64_t num_embeddings,
+    torch::Tensor row_ids_i64,
+    torch::Tensor out_u8,
+    torch::Tensor tags_i64,
+    torch::Tensor cache_u8,
+    torch::Tensor victim_u8,
+    int row_bytes,
+    int n_threads)
+{
+    const int64_t N = row_ids_i64.numel();
+    if (N <= 0) return 0;
+    const int64_t* rids = row_ids_i64.data_ptr<int64_t>();
+    uint8_t* dst = out_u8.data_ptr<uint8_t>();
+    const int64_t n_sets = tags_i64.size(0);
+    int64_t* tags = (n_sets > 0) ? tags_i64.data_ptr<int64_t>() : nullptr;
+    uint8_t* cache = (n_sets > 0) ? cache_u8.data_ptr<uint8_t>() : nullptr;
+    uint8_t* victim = (n_sets > 0) ? victim_u8.data_ptr<uint8_t>() : nullptr;
+    const size_t rb = static_cast<size_t>(row_bytes);
+
+    int64_t n_uniq = 0;
+    {
+        py::gil_scoped_release nogil;
+
+        std::vector<std::pair<int64_t, int64_t>> misses;
+        misses.reserve(static_cast<size_t>(std::min<int64_t>(N, 16384)));
+
+        for (int64_t i = 0; i < N; ++i) {
+            const int64_t rid = rids[i];
+            uint8_t* out_row = dst + static_cast<size_t>(i) * rb;
+            if (rid < 0 || rid >= num_embeddings) {
+                std::memset(out_row, 0, rb);
+                continue;
+            }
+            if (n_sets > 0) {
+                const uint64_t h = (static_cast<uint64_t>(rid) * 11400714819323198485ULL) >> 16;
+                const int64_t s = static_cast<int64_t>(h % static_cast<uint64_t>(n_sets));
+                const int64_t t_off = s * 2;
+                if (tags[t_off] == rid) {
+                    std::memcpy(out_row, cache + static_cast<size_t>(t_off) * rb, rb);
+                    continue;
+                }
+                if (tags[t_off + 1] == rid) {
+                    std::memcpy(out_row, cache + static_cast<size_t>(t_off + 1) * rb, rb);
+                    continue;
+                }
+            }
+            misses.emplace_back(rid, i);
+        }
+
+        if (misses.empty()) return 0;
+
+        // Sort misses by rid (ascending NVMe offset + instant dedup!)
+        std::sort(misses.begin(), misses.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        std::vector<int64_t> uniq_rids;
+        std::vector<size_t> uniq_starts;
+        uniq_rids.reserve(misses.size());
+        uniq_starts.reserve(misses.size() + 1);
+        for (size_t k = 0; k < misses.size(); ++k) {
+            if (k == 0 || misses[k].first != misses[k - 1].first) {
+                uniq_rids.push_back(misses[k].first);
+                uniq_starts.push_back(k);
+            }
+        }
+        uniq_starts.push_back(misses.size());
+        n_uniq = static_cast<int64_t>(uniq_rids.size());
+
+        std::vector<uint8_t> tmp(static_cast<size_t>(n_uniq) * rb);
+        int nw = std::max(1, std::min(n_threads, static_cast<int>((n_uniq + 3) / 4)));
+        std::atomic<bool> io_err{false};
+
+        auto worker = [&](int lo, int hi) {
+            for (int u = lo; u < hi; ++u) {
+                const off_t off = static_cast<off_t>(uniq_rids[u]) * static_cast<off_t>(rb);
+                uint8_t* buf = tmp.data() + static_cast<size_t>(u) * rb;
+                size_t got = 0;
+                while (got < rb) {
+                    ssize_t r = ::pread(fd, buf + got, rb - got, off + static_cast<off_t>(got));
+                    if (r <= 0) {
+                        io_err.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    got += static_cast<size_t>(r);
+                }
+            }
+        };
+
+        if (nw == 1) {
+            worker(0, static_cast<int>(n_uniq));
+        } else {
+            std::vector<std::thread> threads;
+            threads.reserve(static_cast<size_t>(nw));
+            const int chunk = (static_cast<int>(n_uniq) + nw - 1) / nw;
+            for (int w = 0; w < nw; ++w) {
+                int lo = w * chunk;
+                int hi = std::min(static_cast<int>(n_uniq), lo + chunk);
+                if (lo < hi) threads.emplace_back(worker, lo, hi);
+            }
+            for (auto& th : threads) th.join();
+        }
+        if (io_err.load(std::memory_order_relaxed)) {
+            throw std::runtime_error("v50_engram_lookup_and_pread: short or failed pread");
+        }
+
+        // Scatter into out_u8 + update 2-way set-associative cache
+        for (int64_t u = 0; u < n_uniq; ++u) {
+            const uint8_t* src = tmp.data() + static_cast<size_t>(u) * rb;
+            const size_t k0 = uniq_starts[static_cast<size_t>(u)];
+            const size_t k1 = uniq_starts[static_cast<size_t>(u + 1)];
+            for (size_t k = k0; k < k1; ++k) {
+                std::memcpy(dst + static_cast<size_t>(misses[k].second) * rb, src, rb);
+            }
+            if (n_sets > 0) {
+                const int64_t rid = uniq_rids[static_cast<size_t>(u)];
+                const uint64_t h = (static_cast<uint64_t>(rid) * 11400714819323198485ULL) >> 16;
+                const int64_t s = static_cast<int64_t>(h % static_cast<uint64_t>(n_sets));
+                const int64_t t_off = s * 2;
+                int way;
+                if (tags[t_off] == -1) {
+                    way = 0;
+                    victim[s] = 1;
+                } else if (tags[t_off + 1] == -1) {
+                    way = 1;
+                    victim[s] = 0;
+                } else {
+                    way = static_cast<int>(victim[s]);
+                    victim[s] = static_cast<uint8_t>(way ^ 1);
+                }
+                tags[t_off + way] = rid;
+                std::memcpy(cache + static_cast<size_t>(t_off + way) * rb, src, rb);
+            }
+        }
+    }
+    return n_uniq;
+}
 """
 
 
@@ -416,9 +645,10 @@ def build_lex4_cuda_ext(arch_override: str = ""):
     defines = get_cuda_compile_defines(arch)
     return load_inline(
         name=f"lexicon_v4_cuda_{KERNEL_ABI_VERSION}_{safe_arch}",
-        cpp_sources=[CPP_DECLARATIONS],
+        cpp_sources=[CPP_DECLARATIONS, ENGRAM_HOST_CPP_SRC],
         cuda_sources=[assemble_cuda_source()],
         functions=list(EXPORTED_FUNCTIONS),
+        extra_cflags=["-O3", "-pthread"],
         extra_cuda_cflags=["-O3", f"-arch={arch}", "--use_fast_math", "-lineinfo", *defines],
         build_directory=build_dir,
         verbose=False,

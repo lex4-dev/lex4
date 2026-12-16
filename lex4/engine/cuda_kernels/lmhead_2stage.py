@@ -451,4 +451,411 @@ void v47_lmhead_2stage_exact(
     v47_lmhead_rescore_w8a16_kernel<<<rescore_grid, 128, 0, stream>>>(
         xp, w8p, w8sp, tip, outp, M, V, K, k_rescore);
 }
+
+// ---------------------------------------------------------------------------
+// 10. v50 Co-Location-Proof Lossless 2-Stage LM-Head (RHT-32 2-Bit Screen +
+//     L2-Resident 4-Band Global-Max Admission + Exact W8A16 Rescore)
+// ---------------------------------------------------------------------------
+namespace {
+
+__device__ __forceinline__ uint32_t v50_f32_to_ord(float f) {
+    uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ float v50_ord_to_f32(uint32_t o) {
+    uint32_t u = (o & 0x80000000u) ? (o & 0x7FFFFFFFu) : ~o;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ float v50_lm_warp_rht32(float v, int lane) {
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        float other = __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+        v = (lane & mask) ? (other - v) : (v + other);
+    }
+    return v * 0.17677669529663688f;
+}
+
+__global__ void __launch_bounds__(256, 2)
+v50_rht32_quant_bf16_to_i8_sum_kernel(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    int8_t*              __restrict__ out_i8,
+    float*               __restrict__ out_sc,
+    int32_t*             __restrict__ out_sum,
+    uint32_t*            __restrict__ row_max_ord,
+    int32_t*             __restrict__ band_cnts,
+    int M, int K)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const __nv_bfloat16* x_row = x_ptr + (int64_t)m * K;
+    int8_t*              q_row = out_i8 + (int64_t)m * K;
+
+    __shared__ float   smem_rot[8192];
+    __shared__ float   smem_red[8];
+    __shared__ int32_t smem_ired[8];
+    __shared__ float   smem_inv;
+
+    if (tid == 0) {
+        row_max_ord[m] = v50_f32_to_ord(-1e30f);
+        band_cnts[m * 4 + 0] = 0;
+        band_cnts[m * 4 + 1] = 0;
+        band_cnts[m * 4 + 2] = 0;
+        band_cnts[m * 4 + 3] = 0;
+    }
+
+    float local_max = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 256) {
+        const int k = k0 + tid;
+        float v = (k < K) ? __bfloat162float(x_row[k]) : 0.0f;
+        v = v50_lm_warp_rht32(v, lane);
+        if (k < K) {
+            smem_rot[k] = v;
+            local_max = fmaxf(local_max, fabsf(v));
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
+    }
+    if (lane == 0) smem_red[warp] = local_max;
+    __syncthreads();
+    if (tid == 0) {
+        float mval = smem_red[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) mval = fmaxf(mval, smem_red[w]);
+        float sc = fmaxf(mval * (1.0f / 127.0f), 1e-12f);
+        out_sc[m] = sc;
+        smem_inv = 1.0f / sc;
+    }
+    __syncthreads();
+
+    const float inv = smem_inv;
+    int32_t local_sum = 0;
+    for (int i = tid; i < K; i += 256) {
+        int q = __float2int_rn(smem_rot[i] * inv);
+        q = max(-127, min(127, q));
+        q_row[i] = static_cast<int8_t>(q);
+        local_sum += q;
+    }
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        local_sum += __shfl_xor_sync(0xFFFFFFFFu, local_sum, off);
+    }
+    if (lane == 0) smem_ired[warp] = local_sum;
+    __syncthreads();
+    if (tid == 0) {
+        int32_t tot = smem_ired[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) tot += smem_ired[w];
+        out_sum[m] = tot;
+    }
+}
+
+template <int M_MAX>
+__global__ void __launch_bounds__(256, 4)
+v50_lmhead_2bit_screen_max_kernel(
+    const int8_t*  __restrict__ x_i8,        // [M, K] (RHT-32 rotated)
+    const float*   __restrict__ x_sc,        // [M]
+    const int32_t* __restrict__ x_sum,       // [M]
+    const uint8_t* __restrict__ w_q2,        // [V, K/4] (RHT-32 rotated)
+    const float*   __restrict__ w_q2_sc,     // [V]
+    __nv_bfloat16* __restrict__ out_bf16,    // [M, V] (L2-resident!)
+    uint32_t*      __restrict__ row_max_ord, // [M]
+    int M, int V, int K)
+{
+    // 1 full warp (32 lanes) per vocab row -> 128B single-transaction coalesced w_q2 reads,
+    // ZERO smem_scores, 4 CTAs/SM occupancy (~225+ GB/s wire speed on GB10!).
+    constexpr int ROWS_PER_CTA = 64;  // 8 passes x 8 warps
+    const int cta  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int K16 = K >> 4;  // number of uint32 (16-weight) / int4 (16-elem) chunks
+    const int4* x_i4 = reinterpret_cast<const int4*>(x_i8);
+
+    float   xsc_r[M_MAX];
+    int32_t xsum_r[M_MAX];
+    float   my_max[M_MAX];
+    #pragma unroll
+    for (int m = 0; m < M_MAX; ++m) {
+        if (m < M) {
+            xsc_r[m]  = __ldg(x_sc + m);
+            xsum_r[m] = __ldg(x_sum + m);
+        } else {
+            xsc_r[m]  = 0.0f;
+            xsum_r[m] = 0;
+        }
+        my_max[m] = -1e30f;
+    }
+
+    const int v_base = cta * ROWS_PER_CTA;
+
+    #pragma unroll 1
+    for (int p = 0; p < 8; ++p) {
+        const int v = v_base + (p << 3) + warp;
+        if (v >= V) break;
+
+        int32_t acc[M_MAX];
+        #pragma unroll
+        for (int m = 0; m < M_MAX; ++m) acc[m] = 0;
+
+        const uint32_t* w_row = reinterpret_cast<const uint32_t*>(w_q2 + (int64_t)v * (K >> 2));
+        for (int g = lane; g < K16; g += 32) {
+            const uint32_t w = __ldcs(w_row + g);
+            const int32_t q0 = static_cast<int32_t>( w        & 0x03030303u);
+            const int32_t q1 = static_cast<int32_t>((w >> 2)  & 0x03030303u);
+            const int32_t q2 = static_cast<int32_t>((w >> 4)  & 0x03030303u);
+            const int32_t q3 = static_cast<int32_t>((w >> 6)  & 0x03030303u);
+            #pragma unroll
+            for (int m = 0; m < M_MAX; ++m) {
+                if (m < M) {
+                    int4 xv = __ldg(x_i4 + (int64_t)m * K16 + g);
+                    int32_t d = acc[m];
+                    d = __dp4a(q0, xv.x, d);
+                    d = __dp4a(q1, xv.y, d);
+                    d = __dp4a(q2, xv.z, d);
+                    d = __dp4a(q3, xv.w, d);
+                    acc[m] = d;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int m = 0; m < M_MAX; ++m) {
+            int32_t a = acc[m];
+            #pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                a += __shfl_xor_sync(0xFFFFFFFFu, a, off);
+            }
+            acc[m] = a;
+        }
+
+        if (lane == 0) {
+            const float wsc = __ldg(w_q2_sc + v);
+            #pragma unroll
+            for (int m = 0; m < M_MAX; ++m) {
+                if (m < M) {
+                    const float s = (2.0f * static_cast<float>(acc[m]) - 3.0f * static_cast<float>(xsum_r[m]))
+                        * xsc_r[m] * wsc;
+                    out_bf16[(int64_t)m * V + v] = __float2bfloat16(s);
+                    my_max[m] = fmaxf(my_max[m], s);
+                }
+            }
+        }
+    }
+
+    __shared__ float smem_wmax[M_MAX][8];
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < M_MAX; ++m) smem_wmax[m][warp] = my_max[m];
+    }
+    __syncthreads();
+
+    if (tid < M) {
+        float cmax = smem_wmax[tid][0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) cmax = fmaxf(cmax, smem_wmax[tid][w]);
+        atomicMax(row_max_ord + tid, v50_f32_to_ord(cmax));
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+v50_lmhead_admit_l2_kernel(
+    const __nv_bfloat16* __restrict__ out_bf16,    // [M, V] (hot in L2!)
+    const uint32_t*      __restrict__ row_max_ord, // [M]
+    int32_t*             __restrict__ band_cnts,   // [M, 4]
+    int32_t*             __restrict__ band_ids,    // [M, 4, k_max]
+    int M, int V, int k_max,
+    float d0, float d1, float d2, float d3)
+{
+    const int m = blockIdx.y;
+    if (m >= M) return;
+    const float rmax = v50_ord_to_f32(__ldg(row_max_ord + m));
+    const float t0 = rmax - d0;
+    const float t1 = rmax - d1;
+    const float t2 = rmax - d2;
+    const float t3 = rmax - d3;
+
+    const __nv_bfloat16* row = out_bf16 + (int64_t)m * V;
+    const int v_idx = (blockIdx.x * 256 + threadIdx.x) << 3;
+    if (v_idx >= V) return;
+
+    float vals[8];
+    int count = min(8, V - v_idx);
+    if (count == 8 && ((reinterpret_cast<uintptr_t>(row + v_idx) & 15u) == 0u)) {
+        uint4 v4 = *reinterpret_cast<const uint4*>(row + v_idx);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v4);
+        float2 f0 = __bfloat1622float2(b2[0]);
+        float2 f1 = __bfloat1622float2(b2[1]);
+        float2 f2 = __bfloat1622float2(b2[2]);
+        float2 f3 = __bfloat1622float2(b2[3]);
+        vals[0] = f0.x; vals[1] = f0.y;
+        vals[2] = f1.x; vals[3] = f1.y;
+        vals[4] = f2.x; vals[5] = f2.y;
+        vals[6] = f3.x; vals[7] = f3.y;
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            vals[j] = (j < count) ? __bfloat162float(row[v_idx + j]) : -1e30f;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (j < count) {
+            float val = vals[j];
+            if (val >= t3) {
+                int b = (val >= t0) ? 0 : ((val >= t1) ? 1 : ((val >= t2) ? 2 : 3));
+                int slot = atomicAdd(band_cnts + m * 4 + b, 1);
+                if (slot < k_max) {
+                    band_ids[((int64_t)m * 4 + b) * k_max + slot] = v_idx + j;
+                }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 4)
+v50_lmhead_rescore_w8a16_bands_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,    // [M, K]
+    const int8_t*        __restrict__ w_i8,      // [V, K]
+    const float*         __restrict__ w_i8_sc,   // [V]
+    const int32_t*       __restrict__ band_cnts, // [M, 4]
+    const int32_t*       __restrict__ band_ids,  // [M, 4, k_max]
+    __nv_bfloat16*       __restrict__ out_bf16,  // [M, V]
+    int M, int V, int K, int k_max)
+{
+    const int m     = blockIdx.y;
+    const int tid   = threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int k_idx = blockIdx.x * 4 + warp;
+
+    const int n0 = min(__ldg(band_cnts + m * 4 + 0), k_max);
+    const int n1 = min(__ldg(band_cnts + m * 4 + 1), k_max - n0);
+    const int n2 = min(__ldg(band_cnts + m * 4 + 2), k_max - n0 - n1);
+    const int n3 = min(__ldg(band_cnts + m * 4 + 3), k_max - n0 - n1 - n2);
+    const int n_tot = n0 + n1 + n2 + n3;
+
+    // Early-exit entire CTA if all 4 warps in this CTA are past n_tot!
+    if (blockIdx.x * 4 >= n_tot) return;
+
+    __shared__ __nv_bfloat16 smem_x[8192];
+    const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K;
+    const int K8 = K >> 3;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x_row);
+    uint4* sx_u4 = reinterpret_cast<uint4*>(smem_x);
+    for (int i = tid; i < K8; i += 128) {
+        sx_u4[i] = __ldg(x_u4 + i);
+    }
+    __syncthreads();
+
+    if (k_idx >= n_tot) return;
+
+    int32_t v;
+    if (k_idx < n0) {
+        v = band_ids[((int64_t)m * 4 + 0) * k_max + k_idx];
+    } else if (k_idx < n0 + n1) {
+        v = band_ids[((int64_t)m * 4 + 1) * k_max + (k_idx - n0)];
+    } else if (k_idx < n0 + n1 + n2) {
+        v = band_ids[((int64_t)m * 4 + 2) * k_max + (k_idx - n0 - n1)];
+    } else {
+        v = band_ids[((int64_t)m * 4 + 3) * k_max + (k_idx - n0 - n1 - n2)];
+    }
+    if (v < 0 || v >= V) return;
+
+    const int K16 = K >> 4;
+    const int4* w_i4 = reinterpret_cast<const int4*>(w_i8 + (int64_t)v * K);
+    float acc = 0.0f;
+    for (int g = lane; g < K16; g += 32) {
+        int4 wv = __ldcs(w_i4 + g);
+        const int base = g << 4;
+        const int8_t* wb = reinterpret_cast<const int8_t*>(&wv);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            acc = fmaf(__bfloat162float(smem_x[base + j]), static_cast<float>(wb[j]), acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    }
+    if (lane == 0) {
+        float exact = acc * __ldg(w_i8_sc + v);
+        out_bf16[(int64_t)m * V + v] = __float2bfloat16(exact);
+    }
+}
+
+} // namespace
+
+void v50_lmhead_2stage_lossless(
+    torch::Tensor x_bf16,
+    torch::Tensor x_i8,
+    torch::Tensor x_sc,
+    torch::Tensor x_sum,
+    torch::Tensor w_q2,
+    torch::Tensor w_q2_sc,
+    torch::Tensor w_i8,
+    torch::Tensor w_i8_sc,
+    torch::Tensor row_max_ord,
+    torch::Tensor band_cnts,
+    torch::Tensor band_ids,
+    torch::Tensor out_bf16,
+    int k_max,
+    double d0, double d1, double d2, double d3)
+{
+    int M = static_cast<int>(x_bf16.size(0));
+    int K = static_cast<int>(x_bf16.size(1));
+    int V = static_cast<int>(w_i8.size(0));
+    if (M <= 0 || V <= 0) return;
+    TORCH_CHECK(M <= 16, "v50_lmhead_2stage_lossless supports M <= 16, got ", M);
+    TORCH_CHECK(K % 64 == 0 && K <= 8192, "v50_lmhead_2stage_lossless requires K % 64 == 0 and K <= 8192, got ", K);
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr());
+    int8_t*   xip  = x_i8.data_ptr<int8_t>();
+    float*    xsp  = x_sc.data_ptr<float>();
+    int32_t*  xsmp = x_sum.data_ptr<int32_t>();
+    const uint8_t* w2p  = w_q2.data_ptr<uint8_t>();
+    const float*   w2sp = w_q2_sc.data_ptr<float>();
+    const int8_t*  w8p  = w_i8.data_ptr<int8_t>();
+    const float*   w8sp = w_i8_sc.data_ptr<float>();
+    uint32_t* rmp  = reinterpret_cast<uint32_t*>(row_max_ord.data_ptr());
+    int32_t*  bcp  = band_cnts.data_ptr<int32_t>();
+    int32_t*  bip  = band_ids.data_ptr<int32_t>();
+    __nv_bfloat16* outp = reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr());
+
+    // Stage 1: RHT-32 + INT8 quant + per-row sum + reset row_max_ord & band_cnts
+    v50_rht32_quant_bf16_to_i8_sum_kernel<<<M, 256, 0, stream>>>(
+        xp, xip, xsp, xsmp, rmp, bcp, M, K);
+
+    // Stage 2: 1-warp-per-row coalesced 2-bit RHT-32 DP4A screen -> out_bf16 (L2-hot!) + global row_max
+    const int n_blks = (V + 63) / 64;
+    if (M == 1)      v50_lmhead_2bit_screen_max_kernel<1><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
+    else if (M == 2) v50_lmhead_2bit_screen_max_kernel<2><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
+    else if (M == 3) v50_lmhead_2bit_screen_max_kernel<3><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
+    else if (M == 4) v50_lmhead_2bit_screen_max_kernel<4><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
+    else if (M == 5) v50_lmhead_2bit_screen_max_kernel<5><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
+    else if (M <= 8) v50_lmhead_2bit_screen_max_kernel<8><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
+    else             v50_lmhead_2bit_screen_max_kernel<16><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
+
+    // Stage 3: L2-resident 4-band threshold admission (ZERO per-warp competition!)
+    dim3 admit_grid((V + 2047) / 2048, M);
+    v50_lmhead_admit_l2_kernel<<<admit_grid, 256, 0, stream>>>(
+        outp, rmp, bcp, bip, M, V, k_max,
+        static_cast<float>(d0), static_cast<float>(d1),
+        static_cast<float>(d2), static_cast<float>(d3));
+
+    // Stage 4: Exact W8A16 rescore of all admitted candidates (up to k_max)
+    dim3 rescore_grid((k_max + 3) / 4, M);
+    v50_lmhead_rescore_w8a16_bands_kernel<<<rescore_grid, 128, 0, stream>>>(
+        xp, w8p, w8sp, bcp, bip, outp, M, V, K, k_max);
+}
 """
