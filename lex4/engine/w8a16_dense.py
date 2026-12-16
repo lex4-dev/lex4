@@ -48,6 +48,9 @@ _W8_STATE: dict[str, Any] = {
     "lm50_rmax_buf": None,
     "lm50_bcnt_buf": None,
     "lm50_bids_buf": None,
+    "lm50_pin_ids": None,
+    "lm50_pin_buf": None,
+    "lm50_empty_i32": None,
     "retired_bufs": [],
 }
 
@@ -168,7 +171,7 @@ def _get_lmhead_2stage_bufs(
 
 def _get_lmhead_v50_bufs(
     M: int, k_max: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     m_cap = max(16, M)
     k_cap = max(512, k_max)
     sbuf = _W8_STATE["lm2_sum_buf"]
@@ -196,11 +199,16 @@ def _get_lmhead_v50_bufs(
             _W8_STATE["retired_bufs"].append(ibuf)
         ibuf = torch.empty((need_b,), dtype=torch.int32, device=device)
         _W8_STATE["lm50_bids_buf"] = ibuf
+    ebuf = _W8_STATE["lm50_empty_i32"]
+    if ebuf is None or ebuf.device != device:
+        ebuf = torch.empty((0,), dtype=torch.int32, device=device)
+        _W8_STATE["lm50_empty_i32"] = ebuf
     return (
         sbuf[:M],
         rbuf[:M],
         cbuf[: M * 4].view(M, 4),
         ibuf[: M * 4 * k_max].view(M, 4, k_max),
+        ebuf,
     )
 
 
@@ -429,10 +437,16 @@ def w8a16_linear(
         out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
         x_i8, x_sc = _get_i8_act_bufs(M, K, x2.device)
         if lm2_mode == "v50" and hasattr(ext, "v50_lmhead_2stage_lossless"):
-            x_sum, rmax_ord, band_cnts, band_ids = _get_lmhead_v50_bufs(M, lm2_k_rescore, x2.device)
+            x_sum, rmax_ord, band_cnts, band_ids, empty_i32 = _get_lmhead_v50_bufs(M, lm2_k_rescore, x2.device)
+            pin = _W8_STATE["lm50_pin_ids"]
+            pin_arg = (
+                pin
+                if (pin is not None and pin.device == x2.device and int(pin.numel()) == M)
+                else empty_i32
+            )
             ext.v50_lmhead_2stage_lossless(
                 x2, x_i8, x_sc, x_sum, w_q2, w_q2_sc, w_i8, w_sc,
-                rmax_ord, band_cnts, band_ids, out, lm2_k_rescore,
+                rmax_ord, band_cnts, band_ids, pin_arg, out, lm2_k_rescore,
                 1.5, 4.5, 9.0, 13.5,
             )
         else:
@@ -1266,5 +1280,46 @@ def install_post_load_hooks() -> None:
         return res
 
     _mr.GPUModelRunner.load_model = _v4_load_model
+
+    # v50.1 T > 0 RejectionSampler exactness pin guard: unconditionally exact-W8A16-rescore
+    # each speculative verification row's drafted token `input_ids[logits_indices[i + 1]]` (+1 row, ~1.5 us)
+    # so `p_target(d) / q_draft(d)` is 100.000% exact even under flat-entropy / extreme T > 0.
+    lm2_raw = (env_get("LEX4_LMHEAD_2STAGE", "LEXICON_LMHEAD_2STAGE", "0") or "0").strip().lower()
+    if enable_w8 and lm2_raw not in ("0", "false", "off", "none", "", "v47") and hasattr(_mr.GPUModelRunner, "sample"):
+        _orig_sample = _mr.GPUModelRunner.sample
+        _pin_max_m = min(16, int(env_get("LEX4_LMHEAD_2STAGE_MAX_M", "LEXICON_LMHEAD_2STAGE_MAX_M", "16")))
+
+        def _v50_sample_with_pin_ids(self_mr, hidden_states, input_batch, grammar_output):
+            if (
+                getattr(self_mr, "batch_sharder", None) is None
+                and int(getattr(input_batch, "num_draft_tokens", 0) or 0) > 0
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                li = input_batch.logits_indices
+                m = int(li.shape[0])
+                if 1 <= m <= _pin_max_m:
+                    pbuf = _W8_STATE["lm50_pin_buf"]
+                    if pbuf is None or pbuf.device != li.device or pbuf.numel() < 16:
+                        pbuf = torch.full((16,), -1, dtype=torch.int32, device=li.device)
+                        _W8_STATE["lm50_pin_buf"] = pbuf
+                    pin = pbuf[:m]
+                    if m > 1:
+                        t0 = li[: m - 1]
+                        t1 = li[1:m]
+                        nxt_tok = input_batch.input_ids[t1].to(torch.int32)
+                        eim = input_batch.expanded_idx_mapping
+                        same_req = (t1 == (t0 + 1)) & (eim[1:m] == eim[: m - 1])
+                        pin[: m - 1] = torch.where(same_req, nxt_tok, -1)
+                    pin[m - 1] = -1
+                    _W8_STATE["lm50_pin_ids"] = pin
+                    try:
+                        return _orig_sample(self_mr, hidden_states, input_batch, grammar_output)
+                    finally:
+                        pin.fill_(-1)
+                        _W8_STATE["lm50_pin_ids"] = None
+            return _orig_sample(self_mr, hidden_states, input_batch, grammar_output)
+
+        _mr.GPUModelRunner.sample = _v50_sample_with_pin_ids
+
     _mr.GPUModelRunner._lex4_w8a16_hook = True
     _W8_STATE["hooked"] = True

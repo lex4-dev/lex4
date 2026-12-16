@@ -982,7 +982,11 @@ __global__ void v46_pack_decode_groups_freeride_kernel(
     if (tid < T_tok) {
         int base = tid * top_k;
         is_anchor = (anchor_stride <= 1) || ((tid % anchor_stride) == 0);
-        is_alive = is_anchor || (alive_mask == nullptr) || (alive_mask[tid] != 0);
+        // When keep_k == 0 (100% lossless early-exit only), every token obeys alive_mask[tid]
+        // directly so padded trailing slots (e.g. BS=3 -> T=16) also skip MoE cleanly.
+        is_alive = (alive_mask == nullptr)
+            ? true
+            : ((alive_mask[tid] != 0) || (keep_k > 0 && is_anchor));
         for (int k = 0; k < top_k; ++k) {
             k_flag[k] = 0;
             e_loc[k] = -1;
@@ -1385,11 +1389,21 @@ __global__ void v43_fused_route_resident_kernel(
     float*         __restrict__ out_w_ptr,
     int32_t*       __restrict__ flags_ptr,
     int32_t*       __restrict__ mass_ptr,
+    const uint8_t* __restrict__ alive_mask_ptr,
     int T, int E, int top_k, bool renormalize, float scale, float miss_thr)
 {
     const int tok = blockIdx.x;
     if (tok >= T) return;
     const int lane = threadIdx.x;
+
+    // Zero-sync lossless early-exit: skip routing & pager miss recording for dead/padded rows!
+    if (alive_mask_ptr != nullptr && tok < 64 && alive_mask_ptr[tok] == 0) {
+        if (lane < top_k) {
+            out_ids_ptr[(int64_t)tok * top_k + lane] = -1;
+            out_w_ptr[(int64_t)tok * top_k + lane] = 0.0f;
+        }
+        return;
+    }
 
     float scores[MAX_PER_LANE];
     float sel[MAX_PER_LANE];
@@ -1823,6 +1837,7 @@ void v43_fused_route_resident(
     torch::Tensor logits, torch::Tensor bias, torch::Tensor e_to_loc,
     torch::Tensor out_ids, torch::Tensor out_w,
     torch::Tensor flags, torch::Tensor mass,
+    torch::Tensor alive_mask,
     int top_k, int score_mode, bool renormalize, double scale, double miss_thr)
 {
     int T = (int)logits.size(0), E = (int)logits.size(1);
@@ -1837,14 +1852,15 @@ void v43_fused_route_resident(
     float*   owp = out_w.data_ptr<float>();
     int32_t* fp  = (flags.numel() > 0) ? flags.data_ptr<int32_t>() : nullptr;
     int32_t* mp  = (mass.numel() > 0)  ? mass.data_ptr<int32_t>()  : nullptr;
+    const uint8_t* amp = (alive_mask.numel() >= 64) ? alive_mask.data_ptr<uint8_t>() : nullptr;
     float sc = (float)scale, mt = (float)miss_thr;
     bool l_bf16 = (logits.scalar_type() == torch::kBFloat16);
 
     auto dispatch_e = [&]<typename LT, int SM>() {
         const LT* lp = reinterpret_cast<const LT*>(logits.data_ptr());
-        if (E <= 320)      v43_fused_route_resident_kernel<LT, SM, 10><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, T, E, top_k, renormalize, sc, mt);
-        else if (E <= 512) v43_fused_route_resident_kernel<LT, SM, 16><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, T, E, top_k, renormalize, sc, mt);
-        else               v43_fused_route_resident_kernel<LT, SM, 32><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, T, E, top_k, renormalize, sc, mt);
+        if (E <= 320)      v43_fused_route_resident_kernel<LT, SM, 10><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, amp, T, E, top_k, renormalize, sc, mt);
+        else if (E <= 512) v43_fused_route_resident_kernel<LT, SM, 16><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, amp, T, E, top_k, renormalize, sc, mt);
+        else               v43_fused_route_resident_kernel<LT, SM, 32><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, amp, T, E, top_k, renormalize, sc, mt);
     };
     if (!l_bf16) {
         if (score_mode == 0)      dispatch_e.template operator()<float, 0>();

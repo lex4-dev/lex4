@@ -25,7 +25,7 @@ from .symvq_legacy import SYMVQ_LEGACY_SRC
 from .trellis_v2_ops import TRELLIS_V2_OPS_SRC
 from .trellis_v3 import TRELLIS_V3_SRC
 
-KERNEL_ABI_VERSION = "mma_v27"
+KERNEL_ABI_VERSION = "mma_v28"
 
 EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v4_mma_forward",
@@ -205,6 +205,7 @@ void v43_fused_route_resident(
     torch::Tensor logits, torch::Tensor bias, torch::Tensor resident_mask,
     torch::Tensor topk_ids, torch::Tensor topk_w,
     torch::Tensor flags, torch::Tensor mass,
+    torch::Tensor alive_mask,
     int top_k, int score_mode, bool renormalize, double scale, double miss_thr);
 
 void v43_sm_copy_batch_u4(
@@ -419,6 +420,7 @@ void v50_lmhead_2stage_lossless(
     torch::Tensor row_max_ord,
     torch::Tensor band_cnts,
     torch::Tensor band_ids,
+    torch::Tensor pin_ids,
     torch::Tensor out_bf16,
     int k_max,
     double d0, double d1, double d2, double d3);

@@ -384,6 +384,8 @@ def _wrap_router_for_pager(router, rt_layer, global_pager) -> None:
     c1 = torch.tensor(1, dtype=torch.int32, device=dev)
     c2 = torch.tensor(2, dtype=torch.int32, device=dev)
     layer_idx = rt_layer.layer_index
+    wss = _STATE.get("workspaces") or {}
+    ws_alive = next(iter(wss.values())).alive_mask if wss else None
 
     def _v4_select_experts(hidden_states, router_logits, *args, **kwargs):
         capturing = torch.cuda.is_current_stream_capturing()
@@ -407,6 +409,7 @@ def _wrap_router_for_pager(router, rt_layer, global_pager) -> None:
                 router_logits, rt_layer.e_to_loc_fc1,
                 scoring_func=scoring_func, bias=bias, renormalize=renormalize, scale=scale,
                 top_k=top_k, flags_gpu=lp.flags_gpu, mass_gpu=lp.mass_gpu, miss_thr=miss_thr,
+                alive_mask=ws_alive if T <= 64 else None,
             )
             if direct is not None:
                 return direct

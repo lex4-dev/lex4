@@ -273,10 +273,10 @@ class DiskEngramStore:
         if not self._has_fadv_dontneed or n_misses <= 0:
             return
         self._fadv_pending += int(n_misses)
-        # Reclaim OS page-cache asynchronously off the critical path every 8,192 misses
-        # (~32 MB max transient page cache) so 190 GB Engram files never bloat unified RAM
-        # and POSIX_FADV_DONTNEED XArray walks never stall prefill or decode!
-        if self._fadv_pending >= 8192 and not self._fadv_in_flight:
+        # Reclaim OS page-cache asynchronously off the critical path every 32,768 misses
+        # (~128 MB max transient page cache) so 190 GB Engram files never bloat unified RAM
+        # and POSIX_FADV_DONTNEED XArray walks rarely contend with L01 decode preads.
+        if self._fadv_pending >= 32768 and not self._fadv_in_flight:
             self._fadv_pending = 0
             self._fadv_in_flight = True
             fd = self.fd
@@ -483,7 +483,9 @@ def install_engram_disk_hook() -> bool:
             self.lookup(indices, out)
             return out
 
-    _bg_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="lex4-engram-bg")
+    # Single FIFO worker serializes L01 ahead of L14 so L01 (needed after Layer 0, ~1.8 ms)
+    # gets 100% of NVMe IOPS without L14 (not needed until Layer 14, ~30 ms) stealing queue depth!
+    _bg_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lex4-engram-bg")
 
     def _patched_create_embedding(self, layout, layer_hash_index: int):
         disk_dir = _find_engram_disk_dir()
@@ -506,7 +508,17 @@ def install_engram_disk_hook() -> bool:
         )
         head_sizes = tuple(size for order in layout.primes[layer_hash_index] for size in order)
         self._lex4_disk_engram = True
+        self._lex4_engram_layer_id = layer_id
         self._lex4_engram_pending = None
+        self._lex4_engram_timing = {
+            "n_dec": 0,
+            "wait_ms": 0.0,
+            "max_wait_ms": 0.0,
+            "ev_ms": 0.0,
+            "fetch_ms": 0.0,
+            "misses": 0,
+            "dead_toks": 0,
+        }
         print(
             f"[lexicon_v4] DiskEngram L{layer_id} armed: {l_rec['file']} "
             f"({store.num_embeddings:,} rows x {store.row_bytes}B = {store.num_embeddings * store.row_bytes / 1e9:.1f} GB on NVMe, "
@@ -549,16 +561,44 @@ def install_engram_disk_hook() -> bool:
                 return True
         return False
 
+    _engram_timing_on = (env_get("LEX4_ENGRAM_TIMING", "LEXICON_ENGRAM_TIMING", "0") or "0") == "1"
+    _engram_ee_on = float(os.environ.get("LEX4_EARLY_EXIT_TAU", "0") or "0") > 0.0
+    _ws_alive_box: list[Any] = [None]
+
+    def _get_alive_mask_gpu() -> torch.Tensor | None:
+        if not _engram_ee_on:
+            return None
+        am = _ws_alive_box[0]
+        if am is not None:
+            return am
+        try:
+            from . import vllm_plugin as _vp
+
+            wss = _vp._STATE.get("workspaces") or {}
+            if wss:
+                am = next(iter(wss.values())).alive_mask_buf
+                _ws_alive_box[0] = am
+                return am
+        except Exception:
+            pass
+        return None
+
     def _bg_nvme_fetch_async(
         hash_ev: torch.cuda.Event,
         store: DiskEngramStore,
         hash_np: np.ndarray,
         pin_np: np.ndarray,
-    ) -> int:
+        record_timing: bool = False,
+    ) -> tuple[int, int, float, float]:
         # Synchronize ONLY on the background thread (ZERO main-thread / Stream-0 stalls!).
+        t0 = time.perf_counter() if record_timing else 0.0
         hash_ev.synchronize()
+        t1 = time.perf_counter() if record_timing else 0.0
+        n_dead = int(np.count_nonzero(hash_np[:, 0] < 0)) if record_timing else 0
         flat_i64 = np.asarray(hash_np, dtype=np.int64).reshape(-1)
-        return store.fetch_packed(flat_i64, pin_np)
+        n_miss = store.fetch_packed(flat_i64, pin_np)
+        t2 = time.perf_counter() if record_timing else 0.0
+        return n_miss, n_dead, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
 
     @_eg_mod.eager_break_during_capture
     def _patched_start_prefetch(self, hash_ids: torch.Tensor, rows: torch.Tensor) -> None:
@@ -581,6 +621,10 @@ def install_engram_disk_hook() -> bool:
         h_src = hash_ids[:, : emb.n_hash_cols]
         if h_src.dtype != torch.int32:
             h_src = h_src.to(torch.int32)
+        am_gpu = _get_alive_mask_gpu() if T <= 64 else None
+        if am_gpu is not None:
+            # Zero-sync GPU mask: dead speculative suffix rows become -1 -> skipped in NVMe fetch!
+            h_src = torch.where(am_gpu[:T].unsqueeze(1) != 0, h_src, -1)
         h_pin, h_np, h_ev = emb._ensure_hash_pin(T)
         n_rows = T * emb.n_hash_cols
         pin_u8, pin_np, dev_u8 = emb._ensure_staging(n_rows, rows.device)
@@ -592,7 +636,9 @@ def install_engram_disk_hook() -> bool:
         with torch.cuda.stream(pf_stream):
             h_pin.copy_(h_src, non_blocking=True)
             h_ev.record(pf_stream)
-        fut = _bg_pool.submit(_bg_nvme_fetch_async, h_ev, emb.store, h_np, pin_np)
+        fut = _bg_pool.submit(
+            _bg_nvme_fetch_async, h_ev, emb.store, h_np, pin_np, _engram_timing_on and T <= 64
+        )
         self._lex4_engram_pending = (fut, T, pin_u8, dev_u8, rows)
 
     @_eg_mod.eager_break_during_capture
@@ -606,7 +652,31 @@ def install_engram_disk_hook() -> bool:
             return
         self._lex4_engram_pending = None
         fut, T, pin_u8, dev_u8, rows = pending
-        fut.result()
+        if _engram_timing_on and T <= 64:
+            tw0 = time.perf_counter()
+            n_miss, n_dead, ev_ms, fetch_ms = fut.result()
+            wait_ms = (time.perf_counter() - tw0) * 1000.0
+            ts = self._lex4_engram_timing
+            ts["n_dec"] += 1
+            ts["wait_ms"] += wait_ms
+            if wait_ms > ts["max_wait_ms"]:
+                ts["max_wait_ms"] = wait_ms
+            ts["ev_ms"] += ev_ms
+            ts["fetch_ms"] += fetch_ms
+            ts["misses"] += n_miss
+            ts["dead_toks"] += n_dead
+            if ts["n_dec"] % 128 == 0:
+                n = ts["n_dec"]
+                lid = getattr(self, "_lex4_engram_layer_id", -1)
+                print(
+                    f"[lex4_engram_timing] L{lid:02d} n={n} avg_wait={ts['wait_ms']/n:.3f}ms "
+                    f"(max={ts['max_wait_ms']:.2f}ms) avg_ev={ts['ev_ms']/n:.3f}ms "
+                    f"avg_fetch={ts['fetch_ms']/n:.3f}ms avg_miss={ts['misses']/n:.2f} "
+                    f"avg_dead_tok={ts['dead_toks']/n:.2f}",
+                    flush=True,
+                )
+        else:
+            fut.result()
         emb: DiskParallelEngramEmbedding = self.embed_tokens
         # Upload packed 264B rows + bit-exact FP8+UE8M0 -> BF16 dequant on the main stream (~15 us for T<=16!)
         dev_u8.copy_(pin_u8, non_blocking=True)

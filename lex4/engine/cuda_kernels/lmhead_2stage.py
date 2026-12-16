@@ -670,6 +670,7 @@ __global__ void __launch_bounds__(256, 4)
 v50_lmhead_admit_l2_kernel(
     const __nv_bfloat16* __restrict__ out_bf16,    // [M, V] (hot in L2!)
     const uint32_t*      __restrict__ row_max_ord, // [M]
+    const int32_t*       __restrict__ pin_ids,     // [M] or nullptr (drafted token to exclude from bands)
     int32_t*             __restrict__ band_cnts,   // [M, 4]
     int32_t*             __restrict__ band_ids,    // [M, 4, k_max]
     int M, int V, int k_max,
@@ -678,6 +679,7 @@ v50_lmhead_admit_l2_kernel(
     const int m = blockIdx.y;
     if (m >= M) return;
     const float rmax = v50_ord_to_f32(__ldg(row_max_ord + m));
+    const int32_t pin_v = (pin_ids != nullptr) ? __ldg(pin_ids + m) : -1;
     const float t0 = rmax - d0;
     const float t1 = rmax - d1;
     const float t2 = rmax - d2;
@@ -712,10 +714,13 @@ v50_lmhead_admit_l2_kernel(
         if (j < count) {
             float val = vals[j];
             if (val >= t3) {
-                int b = (val >= t0) ? 0 : ((val >= t1) ? 1 : ((val >= t2) ? 2 : 3));
-                int slot = atomicAdd(band_cnts + m * 4 + b, 1);
-                if (slot < k_max) {
-                    band_ids[((int64_t)m * 4 + b) * k_max + slot] = v_idx + j;
+                const int vv = v_idx + j;
+                if (vv != pin_v) {
+                    int b = (val >= t0) ? 0 : ((val >= t1) ? 1 : ((val >= t2) ? 2 : 3));
+                    int slot = atomicAdd(band_cnts + m * 4 + b, 1);
+                    if (slot < k_max) {
+                        band_ids[((int64_t)m * 4 + b) * k_max + slot] = vv;
+                    }
                 }
             }
         }
@@ -727,6 +732,7 @@ v50_lmhead_rescore_w8a16_bands_kernel(
     const __nv_bfloat16* __restrict__ x_bf16,    // [M, K]
     const int8_t*        __restrict__ w_i8,      // [V, K]
     const float*         __restrict__ w_i8_sc,   // [V]
+    const int32_t*       __restrict__ pin_ids,   // [M] or nullptr (always exact-rescored!)
     const int32_t*       __restrict__ band_cnts, // [M, 4]
     const int32_t*       __restrict__ band_ids,  // [M, 4, k_max]
     __nv_bfloat16*       __restrict__ out_bf16,  // [M, V]
@@ -743,9 +749,12 @@ v50_lmhead_rescore_w8a16_bands_kernel(
     const int n2 = min(__ldg(band_cnts + m * 4 + 2), k_max - n0 - n1);
     const int n3 = min(__ldg(band_cnts + m * 4 + 3), k_max - n0 - n1 - n2);
     const int n_tot = n0 + n1 + n2 + n3;
+    const int32_t pin_v = (pin_ids != nullptr) ? __ldg(pin_ids + m) : -1;
+    const int has_pin = (pin_v >= 0 && pin_v < V) ? 1 : 0;
+    const int n_all = n_tot + has_pin;
 
-    // Early-exit entire CTA if all 4 warps in this CTA are past n_tot!
-    if (blockIdx.x * 4 >= n_tot) return;
+    // Early-exit entire CTA if all 4 warps in this CTA are past n_all!
+    if (blockIdx.x * 4 >= n_all) return;
 
     __shared__ __nv_bfloat16 smem_x[8192];
     const __nv_bfloat16* x_row = x_bf16 + (int64_t)m * K;
@@ -757,10 +766,12 @@ v50_lmhead_rescore_w8a16_bands_kernel(
     }
     __syncthreads();
 
-    if (k_idx >= n_tot) return;
+    if (k_idx >= n_all) return;
 
     int32_t v;
-    if (k_idx < n0) {
+    if (k_idx == n_tot) {
+        v = pin_v;
+    } else if (k_idx < n0) {
         v = band_ids[((int64_t)m * 4 + 0) * k_max + k_idx];
     } else if (k_idx < n0 + n1) {
         v = band_ids[((int64_t)m * 4 + 1) * k_max + (k_idx - n0)];
@@ -807,6 +818,7 @@ void v50_lmhead_2stage_lossless(
     torch::Tensor row_max_ord,
     torch::Tensor band_cnts,
     torch::Tensor band_ids,
+    torch::Tensor pin_ids,
     torch::Tensor out_bf16,
     int k_max,
     double d0, double d1, double d2, double d3)
@@ -830,6 +842,7 @@ void v50_lmhead_2stage_lossless(
     uint32_t* rmp  = reinterpret_cast<uint32_t*>(row_max_ord.data_ptr());
     int32_t*  bcp  = band_cnts.data_ptr<int32_t>();
     int32_t*  bip  = band_ids.data_ptr<int32_t>();
+    const int32_t* pinp = (pin_ids.numel() >= M) ? pin_ids.data_ptr<int32_t>() : nullptr;
     __nv_bfloat16* outp = reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr());
 
     // Stage 1: RHT-32 + INT8 quant + per-row sum + reset row_max_ord & band_cnts
@@ -849,13 +862,13 @@ void v50_lmhead_2stage_lossless(
     // Stage 3: L2-resident 4-band threshold admission (ZERO per-warp competition!)
     dim3 admit_grid((V + 2047) / 2048, M);
     v50_lmhead_admit_l2_kernel<<<admit_grid, 256, 0, stream>>>(
-        outp, rmp, bcp, bip, M, V, k_max,
+        outp, rmp, pinp, bcp, bip, M, V, k_max,
         static_cast<float>(d0), static_cast<float>(d1),
         static_cast<float>(d2), static_cast<float>(d3));
 
-    // Stage 4: Exact W8A16 rescore of all admitted candidates (up to k_max)
-    dim3 rescore_grid((k_max + 3) / 4, M);
+    // Stage 4: Exact W8A16 rescore of all admitted candidates (up to k_max) + unconditional pin_ids[m]
+    dim3 rescore_grid((k_max + 4) / 4, M);
     v50_lmhead_rescore_w8a16_bands_kernel<<<rescore_grid, 128, 0, stream>>>(
-        xp, w8p, w8sp, bcp, bip, outp, M, V, K, k_max);
+        xp, w8p, w8sp, pinp, bcp, bip, outp, M, V, K, k_max);
 }
 """

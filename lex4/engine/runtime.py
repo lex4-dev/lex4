@@ -983,14 +983,14 @@ class LexiconV4MoELayer:
             eff_keep_k = 0 if self._is_freeride_protected() else self.freeride_keep_k
             has_alive_mask = ws.alive_mask.numel() > 0
             use_freeride = (
-                (eff_keep_k > 0 or has_alive_mask)
-                and not exact_no_miss
+                not exact_no_miss
                 and wave_accum_f32 is None
                 and K_top <= 16
-                and qlen >= 2
-                and T >= qlen
-                and (T % qlen == 0)
                 and hasattr(self.ext, "v46_pack_decode_groups_freeride")
+                and (
+                    (has_alive_mask and eff_keep_k == 0)
+                    or (eff_keep_k > 0 and qlen >= 2 and T >= qlen and (T % qlen == 0))
+                )
             )
             if use_freeride:
                 self.ext.v46_pack_decode_groups_freeride(

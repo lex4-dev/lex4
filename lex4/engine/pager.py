@@ -1800,7 +1800,7 @@ if _HAS_TRITON:
             tl.store(out_w_ptr + pid * out_w_stride + k_offs, cur_w.to(out_w_ptr.dtype.element_ty), mask=k_mask)
 
 
-_ROUTE_EXT_CACHE: dict[str, Any] = {"ext": None, "empty_f32": {}, "empty_i32": {}}
+_ROUTE_EXT_CACHE: dict[str, Any] = {"ext": None, "empty_f32": {}, "empty_i32": {}, "empty_u8": {}}
 
 
 def _get_route_ext_and_empties(device: torch.device):
@@ -1814,7 +1814,7 @@ def _get_route_ext_and_empties(device: torch.device):
             ext = False
         _ROUTE_EXT_CACHE["ext"] = ext
     if not ext or not hasattr(ext, "v43_fused_route_resident"):
-        return None, None, None
+        return None, None, None, None
     key = str(device)
     ef = _ROUTE_EXT_CACHE["empty_f32"].get(key)
     if ef is None:
@@ -1824,7 +1824,11 @@ def _get_route_ext_and_empties(device: torch.device):
     if ei is None:
         ei = torch.empty(0, dtype=torch.int32, device=device)
         _ROUTE_EXT_CACHE["empty_i32"][key] = ei
-    return ext, ef, ei
+    eu = _ROUTE_EXT_CACHE["empty_u8"].get(key)
+    if eu is None:
+        eu = torch.empty(0, dtype=torch.uint8, device=device)
+        _ROUTE_EXT_CACHE["empty_u8"][key] = eu
+    return ext, ef, ei, eu
 
 
 def fused_route_resident_cuda(
@@ -1839,6 +1843,7 @@ def fused_route_resident_cuda(
     flags_gpu: torch.Tensor | None = None,
     mass_gpu: torch.Tensor | None = None,
     miss_thr: float = 0.15,
+    alive_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """1-warp-per-token incremental CUDA fused router + resident reroute (~6 us vs 69 us Triton!).
 
@@ -1858,17 +1863,18 @@ def fused_route_resident_cuda(
         or score_mode < 0
     ):
         return None
-    ext, empty_f32, empty_i32 = _get_route_ext_and_empties(router_logits.device)
+    ext, empty_f32, empty_i32, empty_u8 = _get_route_ext_and_empties(router_logits.device)
     if ext is None:
         return None
     logits_c = router_logits if router_logits.is_contiguous() else router_logits.contiguous()
     bias_arg = (bias if bias.is_contiguous() else bias.contiguous()) if bias is not None else empty_f32
     flags_arg = flags_gpu if flags_gpu is not None else empty_i32
     mass_arg = mass_gpu if mass_gpu is not None else empty_i32
+    alive_arg = alive_mask if (alive_mask is not None and alive_mask.numel() >= 64) else empty_u8
     out_ids = torch.empty((T, top_k), dtype=torch.int32, device=router_logits.device)
     out_w = torch.empty((T, top_k), dtype=torch.float32, device=router_logits.device)
     ext.v43_fused_route_resident(
-        logits_c, bias_arg, e_to_loc, out_ids, out_w, flags_arg, mass_arg,
+        logits_c, bias_arg, e_to_loc, out_ids, out_w, flags_arg, mass_arg, alive_arg,
         int(top_k), int(score_mode), bool(renormalize), float(scale), float(miss_thr),
     )
     return out_w, out_ids
