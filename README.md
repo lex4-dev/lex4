@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The sub-4-bit inference engine &amp; <code>.lex4</code> format for desktop frontier AI.</strong><br />
-  Run a 320B-parameter frontier MoE (<code>GLM-5.3-Flash</code>) on a <strong>single 128 GB NVIDIA DGX Spark</strong> at <strong>20–45 tok/s</strong> with <strong>262K context</strong>, <strong>zero swap</strong>, and a live per-request <code>fast / balanced / exact</code> NVMe dial.
+  Run frontier MoEs — from <code>GLM-5.3-Flash</code> (<strong>320B</strong>, 262K ctx) to <code>DeepSeek-V4.1-Flash-1214</code> (<strong>763B</strong> + 202 GB NVMe Engram, 131K ctx) — on a <strong>single 128 GB NVIDIA DGX Spark</strong> at <strong>25–61 tok/s</strong> with a live per-request <code>fast / balanced / exact</code> NVMe dial.
 </p>
 
 <p align="center">
@@ -154,6 +154,21 @@ All numbers below are direct measured runs on a single 128 GB DGX Spark (`GLM-5.
 
 *Key takeaway: even at **`64 GB` (`low-ram`)** with `31.5 GiB` free OS RAM, flipping a single hard math prompt to `/exact` recovers **`11/14` (`78.6%`, `0` truncations)** on demand — a `+42.9%` jump over `balanced` on cold prompts!*
 
+### DeepSeek-V4.1-Flash-1214 (`763B` MoE + `202 GB` NVMe Engram on 1× DGX Spark, `v50.2` / `mma_v29`)
+
+Lex4 also brings **763B-parameter `DeepSeek-V4.1-Flash-1214`** (`40` MoE layers × `384` routed experts + `202 GB` bit-exact FP8+UE8M0 Engram tables streamed off NVMe via a persistent 24-thread C++ `pread` pool + `DSpark` speculative drafter) to a **single 128 GB DGX Spark** (`76.2 GB` resident MoE cache, `12.3 GiB` free OS RAM, `131K` FP8 KV context, multimodal Vision + parallel tool calling intact):
+
+| Workload (`DeepSeek-V4.1-Flash-1214-LEX4`, `v50.2` / `mma_v29`) | Measured Speed (1× GB10) | Quality / Exactness Gate |
+|---|---:|---|
+| **Solo Thinking (`BS=1`, `T=0.6`, 512 tok)** | **`29.6–30.4 tok/s`** (`74–81 ms/step`) | Zero Target KL (`0.000000`) |
+| **Concurrent Thinking (`BS=2`, `T=0.6`, 1,024 tok)** | **`30.3–31.6 tok/s` E2E / `34.0–36.9 tok/s` steady** | `137.9 ms/step` (`d=5`) |
+| **Short Code (`BS=1` / `BS=2`, `T=0.0`)** | **`44.5–50.3 tok/s`** (`456 ms` TTFT) / **`48.5–51.7 tok/s` agg** | Exact greedy |
+| **32.9K Dual-Needle (Prefill / Decode)** | **`2,291 tok/s`** (`14.38 s`) / **`59.1–61.0 tok/s`** | **`2/2` needles** |
+| **59.5K Long Context (Prefill / Decode)** | **`2,335 tok/s`** (`25.46 s`) / **`45.1–52.8 tok/s`** | **Needle `OK`** |
+| **Engram Knowledge / Vision / Parallel Tools** | Vision `'Red'` in **`1.85 s`** | **`5/5` (`balanced+think` & `exact`)**, **`2/2` tools** |
+
+See [`docs/NEGATIVE_RESULTS.md`](https://github.com/lex4-dev/lex4/blob/main/docs/NEGATIVE_RESULTS.md) for the full log of empirically falsified GB10 ideas across Qwen4 and DeepSeek-V4.1.
+
 ---
 
 ## How Lex4 Works Under the Hood
@@ -213,8 +228,9 @@ See [LICENSE](https://github.com/lex4-dev/lex4/blob/main/LICENSE) and [NOTICE](h
 
 ## Roadmap
 
-- [x] **Blackwell SM121a (`DGX Spark`)** — 98–99.4% DRAM roofline, `O_DIRECT` `QD=4` pager, live `fast / balanced / exact` mode dial, smart auto-routing proxy, `lex4` CLI & Docker stack
-- [ ] **More `.lex4` Frontier MoE Checkpoints** — DeepSeek, Qwen-MoE, Kimi, Llama-4
+- [x] **Blackwell SM121a (`DGX Spark`)** — 98–99.4% DRAM roofline, `O_DIRECT` `QD=4..6` pager, live `fast / balanced / exact` mode dial, smart auto-routing proxy, `lex4` CLI & Docker stack
+- [x] **763B Frontier MoE (`DeepSeek-V4.1-Flash-1214`) on 1× Spark** — 7-tier Trellis v3 + NVMe DiskEngram + DSpark + `mma_v29` SM121a zero-loss stack (`30–61 tok/s` decode, `2,300+ tok/s` prefill)
+- [ ] **More `.lex4` Frontier MoE Checkpoints** — Qwen-MoE, Kimi, Llama-4
 - [ ] **Commercial-Clean Speculative Decoding** — native MTP / Apache-2.0 drafter support
 - [ ] **Apple Silicon (Metal / MLX) Backend** — bringing `.lex4` sub-4-bit MoE + NVMe paging to unified-memory Mac Studio / MacBook Pro
 - [ ] **Multi-Spark Tensor & Pipeline Scaling** — 600B–1T+ models across 2–4 Sparks
