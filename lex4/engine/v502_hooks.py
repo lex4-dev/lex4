@@ -19,13 +19,17 @@ All hooks live cleanly inside Lex4 (zero vLLM container file edits) and preserve
   5. `LEX4_REPLAY_TEXT_SKIP_TAIL=1`:
        Enables per-request text-only `_skip_tail_min_remaining` on `DeepseekV41ModelState` while
        preserving unmodified behavior on multimodal/vision requests (-350 to -420 ms/chunk prefill).
-  6. `LEX4_DSV41_LOW_IS_CHAT=1` (DeepSeek-V4.1 only):
-       Maps `reasoning_effort` in `("none", "minimal", "low")` to DeepSeek-V4.1 native `chat` mode
-       (`thinking=False`, zero hidden reasoning tokens) across both prompt rendering and parser
-       decoding, adds OpenAI-standard `"medium"` (budget=35) and `"minimal"` (budget=10) to
-       `REASONING_EFFORT_MAPPINGS`, applies crisp default `chat`-mode sampling (`temperature=0.4`,
-       `top_p=0.95` via `LEX4_DSV41_CHAT_TEMP` / `LEX4_DSV41_CHAT_TOP_P` when caller omits them),
-       and preserves explicit `chat_template_kwargs.enable_thinking` and caller sampling params.
+  6. `DSV41EffortFix` (DeepSeek-V4.1 only):
+       Fixes OpenAI `reasoning_effort` semantics across `ChatCompletionRequest`, `ResponsesRequest`,
+       `DeepseekV41Tokenizer`, and `DeepSeekV4Parser`:
+       - Adds `"minimal"` (10), `"low"` (15), `"medium"` (35), and `"none"` (1) to
+         `REASONING_EFFORT_MAPPINGS` (preserving stock `"high": 75, "xhigh": 75, "max": 100`).
+       - Uses vLLM's GPU-native `thinking_token_budget` to hard-cap native thinking for
+         `"minimal"` (`96`), `"low"` (`192`), and `"medium"` (`512`) so agentic tool calls keep
+         DeepSeek-V4.1's RL-trained reasoning (no copy-loops or tool typos) while bounding
+         thinking latency to ~2-6s on `"low"` instead of 40-109s spirals. `"high"`/`"max"` stay
+         uncapped, `"none"` (or explicit `enable_thinking=False`) enters `chat` mode (`T=0.4`,
+         `top_p=0.95`), and `LEX4_DSV41_LOW_IS_CHAT=1` optionally restores zero-think `low->chat`.
 """
 from __future__ import annotations
 
@@ -638,21 +642,61 @@ def _parse_opt_float(raw: str | None, *, lo: float, hi: float) -> float | None:
     return v
 
 
+def _resolve_dsv41_thinking_cap(
+    reasoning_effort: Any,
+    chat_template_kwargs: dict[str, Any] | None,
+    *,
+    low_is_chat: bool,
+    think_caps: dict[str, int],
+) -> int | None:
+    """Return GPU `thinking_token_budget` cap for DeepSeek-V4.1 native thinking requests, or None.
+
+    Returns `None` (uncapped) for `chat` mode requests, `"high"` / `"xhigh"` / `"max"`,
+    omitted effort, or any effort whose configured cap is `<= 0`.
+    """
+    if _is_dsv41_chat_request(reasoning_effort, chat_template_kwargs, low_is_chat=low_is_chat):
+        return None
+    raw_user = chat_template_kwargs if isinstance(chat_template_kwargs, dict) else {}
+    eff = reasoning_effort if reasoning_effort is not None else raw_user.get("reasoning_effort")
+    if not isinstance(eff, str):
+        return None
+    cap = think_caps.get(eff.strip().lower(), 0)
+    return cap if cap > 0 else None
+
+
+def _parse_opt_int(raw: str | None, *, default: int, lo: int = 0, hi: int = 65536) -> int:
+    if raw is None or not raw.strip():
+        return default
+    s = raw.strip().lower()
+    if s in ("off", "none", "false", "disabled"):
+        return 0
+    try:
+        v = int(s)
+    except ValueError:
+        return default
+    return max(lo, min(hi, v))
+
+
 def _install_dsv41_reasoning_effort_hook() -> list[str]:
     """Fix DeepSeek-V4.1 `reasoning_effort` semantics cleanly inside Lex4 (zero vLLM file edits).
 
-    Stock vLLM maps `reasoning_effort="low"` to budget `50/100` with `enable_thinking=True` and
-    rejects `"medium"` / `"minimal"` with HTTP 400. When DeepSeek-V4.1 is active:
-      - Adds `"minimal"`, `"medium"` (default 35 via `LEX4_DSV41_MEDIUM_BUDGET`), and `"none"`
-        to `REASONING_EFFORT_MAPPINGS` (preserving stock `"high": 75, "xhigh": 75, "max": 100`).
-      - When `LEX4_DSV41_LOW_IS_CHAT=1` (default), maps `reasoning_effort` in
-        `("none", "minimal", "low")` to `enable_thinking=False` (`thinking_mode="chat"`) in
-        `build_chat_params`, `DeepseekV41Tokenizer.apply_chat_template`, and `DeepSeekV4Parser`
-        unless the caller explicitly set `enable_thinking` or `thinking` in `chat_template_kwargs`.
+    Stock vLLM maps `reasoning_effort="low"` to uncapped budget `50/100` (which spirals to
+    1,000-2,500 thinking tokens on long agent sessions) and rejects `"medium"` / `"minimal"` with
+    HTTP 400. When DeepSeek-V4.1 is active:
+      - Adds `"minimal"` (10), `"low"` (15), `"medium"` (35), and `"none"` (1) to
+        `REASONING_EFFORT_MAPPINGS` (preserving stock `"high": 75, "xhigh": 75, "max": 100`).
+      - Keeps `"minimal"`, `"low"`, and `"medium"` in DeepSeek-V4.1's native RL-trained thinking
+        mode (preventing `chat`-mode tool typos and copy-loops), while enforcing vLLM's GPU-native
+        `thinking_token_budget` caps (`minimal=96`, `low=192`, `medium=512` by default; `0`=off)
+        unless the caller already supplied `thinking_token_budget`.
+      - Applies `top_p=0.95` default in thinking mode (official DeepSeek eval setting) and
+        `temperature=0.4, top_p=0.95` default in `chat` mode (`none` or explicit
+        `enable_thinking=False`) when caller omits them.
+      - Optional `LEX4_DSV41_LOW_IS_CHAT=1` switches `"minimal"`/`"low"` to zero-think `chat` mode.
       - Strictly isolated to DeepSeek-V4.1 via `_V502_STATE["dsv41_active"]` (zero effect on
         Qwen4, GLM, or any other model family).
     """
-    low_is_chat = env_get("LEX4_DSV41_LOW_IS_CHAT", "LEXICON_DSV41_LOW_IS_CHAT", "1") != "0"
+    low_is_chat = env_get("LEX4_DSV41_LOW_IS_CHAT", "LEXICON_DSV41_LOW_IS_CHAT", "0") == "1"
     med_budget = max(
         1,
         min(
@@ -660,17 +704,27 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
             int(env_get("LEX4_DSV41_MEDIUM_BUDGET", "LEXICON_DSV41_MEDIUM_BUDGET", "35") or "35"),
         ),
     )
-    low_budget_default = "15" if low_is_chat else "50"
     low_budget = max(
         1,
         min(
             100,
-            int(
-                env_get("LEX4_DSV41_LOW_BUDGET", "LEXICON_DSV41_LOW_BUDGET", low_budget_default)
-                or low_budget_default
-            ),
+            int(env_get("LEX4_DSV41_LOW_BUDGET", "LEXICON_DSV41_LOW_BUDGET", "15") or "15"),
         ),
     )
+    think_caps: dict[str, int] = {
+        "minimal": _parse_opt_int(
+            env_get("LEX4_DSV41_MINIMAL_THINK_CAP", "LEXICON_DSV41_MINIMAL_THINK_CAP", "96"),
+            default=96,
+        ),
+        "low": _parse_opt_int(
+            env_get("LEX4_DSV41_LOW_THINK_CAP", "LEXICON_DSV41_LOW_THINK_CAP", "192"),
+            default=192,
+        ),
+        "medium": _parse_opt_int(
+            env_get("LEX4_DSV41_MEDIUM_THINK_CAP", "LEXICON_DSV41_MEDIUM_THINK_CAP", "512"),
+            default=512,
+        ),
+    }
     chat_temp = _parse_opt_float(
         env_get("LEX4_DSV41_CHAT_TEMP", "LEXICON_DSV41_CHAT_TEMP", "0.4"),
         lo=0.0,
@@ -678,6 +732,11 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
     )
     chat_top_p = _parse_opt_float(
         env_get("LEX4_DSV41_CHAT_TOP_P", "LEXICON_DSV41_CHAT_TOP_P", "0.95"),
+        lo=0.01,
+        hi=1.0,
+    )
+    think_top_p = _parse_opt_float(
+        env_get("LEX4_DSV41_THINK_TOP_P", "LEXICON_DSV41_THINK_TOP_P", "0.95"),
         lo=0.01,
         hi=1.0,
     )
@@ -834,9 +893,7 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
 
                 _req_cls.build_chat_params = _make_build_wrapper(_orig_build)
 
-                if (chat_temp is not None or chat_top_p is not None) and hasattr(
-                    _req_cls, "to_sampling_params"
-                ):
+                if hasattr(_req_cls, "to_sampling_params"):
                     _orig_to_sp = _req_cls.to_sampling_params
                     _is_resp = _cls_name == "ResponsesRequest"
 
@@ -846,25 +903,46 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
                             max_tokens,
                             default_sampling_params=None,
                         ):
+                            think_cap: int | None = None
                             if _V502_STATE["dsv41_active"]:
                                 if is_resp:
                                     r_obj = getattr(self, "reasoning", None)
                                     req_eff = getattr(r_obj, "effort", None) if r_obj is not None else None
                                 else:
                                     req_eff = getattr(self, "reasoning_effort", None)
-                                if _is_dsv41_chat_request(
+                                req_ck = getattr(self, "chat_template_kwargs", None)
+                                is_chat = _is_dsv41_chat_request(
                                     req_eff,
-                                    getattr(self, "chat_template_kwargs", None),
+                                    req_ck,
                                     low_is_chat=low_is_chat,
-                                ):
-                                    default_sampling_params = _apply_dsv41_chat_sampling_defaults(
-                                        default_sampling_params,
-                                        chat_temp=chat_temp,
-                                        chat_top_p=chat_top_p,
-                                    )
+                                )
+                                if is_chat:
+                                    if chat_temp is not None or chat_top_p is not None:
+                                        default_sampling_params = _apply_dsv41_chat_sampling_defaults(
+                                            default_sampling_params,
+                                            chat_temp=chat_temp,
+                                            chat_top_p=chat_top_p,
+                                        )
+                                else:
+                                    if think_top_p is not None:
+                                        default_sampling_params = _apply_dsv41_chat_sampling_defaults(
+                                            default_sampling_params,
+                                            chat_temp=None,
+                                            chat_top_p=think_top_p,
+                                        )
+                                    if getattr(self, "thinking_token_budget", None) is None:
+                                        think_cap = _resolve_dsv41_thinking_cap(
+                                            req_eff,
+                                            req_ck,
+                                            low_is_chat=low_is_chat,
+                                            think_caps=think_caps,
+                                        )
                             if default_sampling_params is None and not is_resp:
                                 default_sampling_params = {}
-                            return orig_sp_fn(self, max_tokens, default_sampling_params)
+                            sp = orig_sp_fn(self, max_tokens, default_sampling_params)
+                            if think_cap is not None and getattr(sp, "thinking_token_budget", None) is None:
+                                sp.thinking_token_budget = think_cap
+                            return sp
 
                         return _lex4_to_sampling_params
 
@@ -877,10 +955,12 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
 
     if not hooked_any:
         return []
-    mode_tag = "low->chat" if low_is_chat else f"low={low_budget}"
-    samp_tag = ""
-    if chat_temp is not None or chat_top_p is not None:
-        samp_tag = f",chat_t={chat_temp}/p={chat_top_p}"
+    mode_tag = (
+        "low->chat"
+        if low_is_chat
+        else f"cap={think_caps['minimal']}/{think_caps['low']}/{think_caps['medium']}"
+    )
+    samp_tag = f",chat_t={chat_temp}/p={chat_top_p},think_p={think_top_p}"
     return [f"DSV41EffortFix({mode_tag},med={med_budget}{samp_tag})"]
 
 

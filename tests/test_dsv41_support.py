@@ -487,3 +487,25 @@ def test_dsv41_chat_sampling_defaults():
     assert _parse_opt_float("-1", lo=0.0, hi=2.0) is None
 
 
+def test_dsv41_thinking_token_budget_resolution():
+    from lex4.engine.v502_hooks import _resolve_dsv41_thinking_cap
+
+    caps = {"minimal": 96, "low": 192, "medium": 512}
+    # Native capped thinking mode (low_is_chat=False)
+    assert _resolve_dsv41_thinking_cap("minimal", None, low_is_chat=False, think_caps=caps) == 96
+    assert _resolve_dsv41_thinking_cap("low", None, low_is_chat=False, think_caps=caps) == 192
+    assert _resolve_dsv41_thinking_cap(None, {"reasoning_effort": "low"}, low_is_chat=False, think_caps=caps) == 192
+    assert _resolve_dsv41_thinking_cap("medium", None, low_is_chat=False, think_caps=caps) == 512
+    # High / max / omitted / none / explicit enable_thinking=False stay uncapped (None)
+    assert _resolve_dsv41_thinking_cap("high", None, low_is_chat=False, think_caps=caps) is None
+    assert _resolve_dsv41_thinking_cap("max", None, low_is_chat=False, think_caps=caps) is None
+    assert _resolve_dsv41_thinking_cap(None, None, low_is_chat=False, think_caps=caps) is None
+    assert _resolve_dsv41_thinking_cap("none", None, low_is_chat=False, think_caps=caps) is None
+    assert _resolve_dsv41_thinking_cap("low", {"enable_thinking": False}, low_is_chat=False, think_caps=caps) is None
+    # Explicit enable_thinking=True + low still respects the low cap
+    assert _resolve_dsv41_thinking_cap("low", {"enable_thinking": True}, low_is_chat=False, think_caps=caps) == 192
+    # When low_is_chat=True, low enters chat mode -> no thinking cap needed
+    assert _resolve_dsv41_thinking_cap("low", None, low_is_chat=True, think_caps=caps) is None
+
+
+
