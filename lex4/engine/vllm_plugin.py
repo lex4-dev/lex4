@@ -313,7 +313,7 @@ def _install_opt_in_routing_logger(log_dir: str) -> None:
                         if active_file.exists():
                             raw_s = active_file.read_text().strip()
                             if "/" in raw_s:
-                                sp, sid = raw_s.split("/", 1)
+                                sp, sid = raw_s.rsplit("/", 1)
                             else:
                                 sp, sid = "calib", raw_s
                             if sid != log_state["sid"] or sp != log_state["split"]:

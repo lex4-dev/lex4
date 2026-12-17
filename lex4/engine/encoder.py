@@ -1011,7 +1011,7 @@ def run_stage1_sensitivity(
             f"probe2.5 E2E SNR: {' '.join(dom_est_snrs)} | cold<32={rec['cold_experts_lt32']}",
             flush=True,
         )
-        del payload_obj, dom_batches
+        del dom_batches
         torch.cuda.empty_cache()
 
     print(f"[Stage1] Completed {len(target_layers)} layers in {(time.perf_counter() - t_all)/60:.1f} min.", flush=True)
@@ -1622,6 +1622,7 @@ def run_stage2_encode(
     bos_clip_mult: float = 3.0,
     down_shift: bool = True,
     codec: str = "symvq",
+    dspark: bool = False,
     device: torch.device | str = "cuda:0",
 ) -> Path:
     """Stage 2: Exact block-LDL encode directly to `.lex4` (v1 SymVQ or v2 Trellis-L14) + multi-domain GPU self-verify!"""
@@ -1861,7 +1862,7 @@ def run_stage2_encode(
                 b2 = serialize_matrix_payload(H, I, t2, p0_2, p1_2, p2_2, sc2, group_size=0, scale_bytes=2, codec="symvq")
             expert_blobs.append((t1, t2, b1 + b2))
 
-        del payload_obj, dom_batches
+        del dom_batches
         torch.cuda.empty_cache()
 
         info = write_v4_layer(

@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The sub-4-bit inference engine &amp; <code>.lex4</code> format for desktop frontier AI.</strong><br />
-  Run frontier MoEs — from <code>GLM-5.3-Flash</code> (<strong>320B</strong>, 262K ctx) to <code>DeepSeek-V4.1-Flash-1214</code> (<strong>763B</strong> + 202 GB NVMe Engram, 131K ctx / 6.26× KV concurrency) — on a <strong>single 128 GB NVIDIA DGX Spark</strong> at <strong>25–63 tok/s</strong> with a live per-request <code>fast / balanced / exact</code> NVMe dial.
+  Run frontier MoEs — from <code>GLM-5.3-Flash</code> (<strong>320B</strong>, 262K ctx) to <code>DeepSeek-V4.1-Flash-1214</code> (<strong>763B</strong> + 202 GB NVMe Engram, 131K ctx / 6.26× KV concurrency) — on a <strong>single 128 GB NVIDIA DGX Spark</strong> at <strong>26–63 tok/s</strong> with a live per-request <code>fast / balanced / exact</code> NVMe dial.
 </p>
 
 <p align="center">
@@ -158,17 +158,18 @@ All numbers below are direct measured runs on a single 128 GB DGX Spark (`GLM-5.
 
 Lex4 also brings **763B-parameter `DeepSeek-V4.1-Flash-1214`** (`40` MoE layers × `384` routed experts + `202 GB` bit-exact FP8+UE8M0 Engram tables streamed off NVMe + `3.00 bpw` Trellis-v3 `DSpark` speculative drafter + Vision) to a **single 128 GB DGX Spark** (`81.5 GB` structural water-filled resident MoE cache, **`820,684` KV tokens = `6.26×` full 131K concurrency in `2.0 GiB`** via native `528B` inline MXFP8 SWA + `288B` QAT `nvfp4_ds_mla` compressed KV, `12.1–12.4 GiB` free OS RAM, `0` swap growth, and multimodal Vision + parallel tool calling intact):
 
-| Workload (`DeepSeek-V4.1-Flash-1214-LEX4`, `v51` / `mma_v31`) | Measured Speed (1× GB10) | Quality / Exactness Gate |
+| Workload (`DeepSeek-V4.1-Flash-1214-LEX4`, `v54` `2.55 bpw` + `F1`) | Measured Speed (1× GB10) | Quality / Exactness Gate |
 |---|---:|---|
-| **Solo Thinking (`BS=1`, `T=1.0`, 640 tok)** | **`32.8–34.5 tok/s`** (`2.80–3.05 tok/step`; up to `47–53 tok/s` agentic) | Zero Target KL (`0.000000`), `TAU=0.08` |
-| **Concurrent Thinking (`BS=2`, `T=1.0`, 560 tok)** | **`32.5–33.2 tok/s` agg** (`17.6–18.7/req`; up to `56–63 tok/s` agg) | `W4A16-MMA` `M=9..192` (`1.49×–5.78×` vs GEMV) |
-| **Prose (`BS=1`, `T=0.6`, 256 tok)** | **`22.8–25.8 tok/s`** (`361–394 ms` TTFT) | Target-gated `SWA_ALIVE_SKIP=1` |
-| **Short Code (`BS=1`, `T=0.0`, 256 tok)** | **`45.2–46.5 tok/s`** (`4.25–4.37 tok/step`, `354–358 ms` TTFT) | Exact greedy |
-| **30K Dual-Needle (Prefill / Decode)** | **`2,152–2,156 tok/s`** (`13.84–14.15 s`) / **`58.0–59.5 tok/s`** | **`2/2` needles** |
-| **54–58K Long Context (Prefill / Decode)** | **`2,166–2,177 tok/s`** (`24.82–26.93 s`) / **`49.2–54.2 tok/s`** | **Needle `OK`**, **`6.26×` 131K KV** (`nvfp4_ds_mla`) |
-| **NLL / Engram / Vision / Tools / Loop-Trap** | Vision `'Red'`/`'Blue'` in **`2.73–3.20 s`** (`LazyVision` `+970 MB` RAM) | **NLL `1.7857`**, **`5/5` (`exact`)**, **`2/2` tools**, **`3/3` loop-break** |
+| **MoE Footprint & Residency (`81.5 GB` budget)** | **`173.58 GB` (`2.5544 bpw`, `-30.6 GB` vs `3.00 bpw`)** | **`47.0%` resident (`+1,086` experts)**, Fisher-Top-12 @ `3.00 bpw` |
+| **Solo Thinking (`BS=1`, `T=1.0`, 640 tok)** | **`35.6–37.7 tok/s`** (**`40.0 tok/s` peak**; `2.67–2.83 tok/step`) | Zero Target KL (`0.000000`), `F1` Bellman `fresh` (`0.030 ms` sync) |
+| **Concurrent Thinking (`BS=2`, `T=1.0`, 560 tok)** | **`38.0–39.6 tok/s` agg** (`21.3–21.4/req`; `40.1` @ `3.00 bpw`) | `W4A16-MMA` `M=9..192` (`+20.5%` vs `v51`) |
+| **Prose (`BS=1`, `T=0.6`, 256 tok)** | **`26.0–26.4 tok/s`** (`360–368 ms` TTFT; `29.6` @ `3.00 bpw`) | `F1` shrinks to `k=1..2` on high-entropy prose pivots |
+| **Short Code (`BS=1`, `T=0.0`, 256 tok)** | **`49.0–51.3 tok/s`** (`4.20–4.32 tok/step`, `331 ms` TTFT) | Exact greedy (`+11.8%` vs `v51`) |
+| **32K Dual-Needle (Prefill / Decode)** | **`2,164–2,192 tok/s`** (`14.65 s`) / **`60.2–62.9 tok/s`** | **`2/2` needles** |
+| **57K Long Context (Prefill / Decode)** | **`2,188 tok/s`** (`26.17 s`) / **`53.4 tok/s`** | **Needle `OK`**, **`6.26×` 131K KV** (`nvfp4_ds_mla`) |
+| **NLL / Engram / Vision / Tools / Loop-Trap** | Vision `'Red'`/`'Blue'` in **`0.52–0.60 s`** warm (`LazyVision` `+970 MB`) | **NLL `1.7889`** (`+0.003` vs `3.00 bpw`), **`5/5` (`exact`)**, **`2/2` tools**, **`3/3` loop-break** |
 
-See [`docs/NEGATIVE_RESULTS.md`](https://github.com/lex4-dev/lex4/blob/main/docs/NEGATIVE_RESULTS.md) for the full log of empirically falsified GB10 ideas across Qwen4 and DeepSeek-V4.1 (`v50.2` & `v51`).
+See [`docs/NEGATIVE_RESULTS.md`](https://github.com/lex4-dev/lex4/blob/main/docs/NEGATIVE_RESULTS.md) for the full log of empirically falsified GB10 ideas across Qwen4 and DeepSeek-V4.1 (`v50.2`–`v54`).
 
 ---
 
@@ -230,7 +231,7 @@ See [LICENSE](https://github.com/lex4-dev/lex4/blob/main/LICENSE) and [NOTICE](h
 ## Roadmap
 
 - [x] **Blackwell SM121a (`DGX Spark`)** — 98–99.4% DRAM roofline, `O_DIRECT` `QD=4..6` pager, live `fast / balanced / exact` mode dial, smart auto-routing proxy, `lex4` CLI & Docker stack
-- [x] **763B Frontier MoE (`DeepSeek-V4.1-Flash-1214`) on 1× Spark** — 7-tier Trellis v3 + `3.00 bpw` DSpark + NVMe DiskEngram + `mma_v31` `W4A16-MMA` + `528B/288B` QAT `nvfp4_ds_mla` KV (`820K` tok / `6.26×` 131K concurrency, `33–63 tok/s` decode, `2,175+ tok/s` prefill)
+- [x] **763B Frontier MoE (`DeepSeek-V4.1-Flash-1214`) on 1× Spark** — `v54` Fisher-Optimal `2.55 bpw` Hessian-LDLQ (`173.6 GB` / `47.0%` resident in `81.5 GB`) + `F1` Elastic `PIECEWISE` Width (`0.030 ms` sync) + `3.00 bpw` DSpark + NVMe DiskEngram + `mma_v31` `W4A16-MMA` + `528B/288B` QAT `nvfp4_ds_mla` KV (`820K` tok / `6.26×` 131K concurrency, **`37.7–62.9 tok/s`** decode, **`2,192 tok/s`** prefill, **`1.7889`** NLL, **`5/5`** exact Engram)
 - [ ] **More `.lex4` Frontier MoE Checkpoints** — Qwen-MoE, Kimi, Llama-4
 - [ ] **Commercial-Clean Speculative Decoding** — native MTP / Apache-2.0 drafter support
 - [ ] **Apple Silicon (Metal / MLX) Backend** — bringing `.lex4` sub-4-bit MoE + NVMe paging to unified-memory Mac Studio / MacBook Pro

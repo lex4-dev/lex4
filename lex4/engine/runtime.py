@@ -132,7 +132,8 @@ class LexiconV4Workspace:
         # LEX4_EARLY_EXIT_TAU > 0; empty tensor otherwise so default v43 path has zero overhead).
         self.alive_mask_buf = torch.ones((64,), dtype=torch.uint8, device=device)
         _ee_tau = float(os.environ.get("LEX4_EARLY_EXIT_TAU", "0") or "0")
-        self.alive_mask = self.alive_mask_buf if _ee_tau > 0.0 else self.empty_miss
+        _f1_on = (os.environ.get("LEX4_F1_ELASTIC", "0") or "0") == "1"
+        self.alive_mask = self.alive_mask_buf if (_ee_tau > 0.0 or _f1_on) else self.empty_miss
         self.empty_f32 = torch.empty((0,), dtype=torch.float32, device=device)
         self.renorm_only_flags = torch.zeros((num_experts,), dtype=torch.uint8, device=device)
 

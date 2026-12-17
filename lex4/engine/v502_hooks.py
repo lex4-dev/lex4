@@ -1823,6 +1823,343 @@ def _install_lazy_vision_offload_hook() -> list[str]:
         return []
 
 
+def _install_dspark_overlay_hook() -> list[str]:
+    """Non-destructive overlay of fine-tuned `mtp.*` weights into DSparkDeepseekV4ForCausalLM."""
+    ov_path = (env_get("LEX4_DSPARK_OVERLAY_PATH", "LEXICON_DSPARK_OVERLAY_PATH", "") or "").strip()
+    if not ov_path:
+        return []
+    import os
+
+    if not os.path.isfile(ov_path):
+        print(f"[lexicon_v4] WARNING: LEX4_DSPARK_OVERLAY_PATH not found: {ov_path}", flush=True)
+        return []
+    try:
+        from safetensors import safe_open
+        from vllm.models.deepseek_v41.nvidia import dspark as _dsp_m
+
+        cls = _dsp_m.DSparkDeepseekV4ForCausalLM
+        if getattr(cls, "_lex4_v53_overlay", False):
+            return []
+        _orig_load = cls.load_weights
+
+        def _v53_load_weights(self_m, weights):
+            with safe_open(ov_path, framework="pt", device="cpu") as sf:
+                ov_keys = set(sf.keys())
+                applied: set[str] = set()
+
+                def _gen():
+                    for name, w in weights:
+                        if name in ov_keys:
+                            applied.add(name)
+                            yield name, sf.get_tensor(name)
+                        else:
+                            yield name, w
+                    # Yield any overlay-only keys not present in base stream (should be empty normally)
+                    for rem in sorted(ov_keys - applied):
+                        applied.add(rem)
+                        yield rem, sf.get_tensor(rem)
+
+                res = _orig_load(self_m, _gen())
+            print(
+                f"[lexicon_v4] DSparkOverlay applied {len(applied)}/{len(ov_keys)} tensors from {ov_path}",
+                flush=True,
+            )
+            return res
+
+        cls.load_weights = _v53_load_weights
+        cls._lex4_v53_overlay = True
+        return [f"DSparkOverlay({os.path.basename(ov_path)})"]
+    except Exception as exc:
+        print(f"[lexicon_v4] WARNING: DSparkOverlay hook skipped: {exc}", flush=True)
+        return []
+
+
+def _install_glue_overlay_hook() -> list[str]:
+    """Non-destructive overlay of blockwise-distilled target glue weights (`shared_experts/mHC/ffn_norm`)."""
+    ov_path = (env_get("LEX4_GLUE_OVERLAY_PATH", "LEXICON_GLUE_OVERLAY_PATH", "") or "").strip()
+    if not ov_path:
+        return []
+    import os
+
+    if not os.path.isfile(ov_path):
+        print(f"[lexicon_v4] WARNING: LEX4_GLUE_OVERLAY_PATH not found: {ov_path}", flush=True)
+        return []
+    try:
+        from safetensors import safe_open
+        from vllm.models.deepseek_v41.nvidia import model as _dsv41_m
+
+        target_classes = [_dsv41_m.DeepseekV41LLMForCausalLM]
+        try:
+            from vllm.models.deepseek_v41 import vl_model as _dsv41_vl
+
+            if hasattr(_dsv41_vl, "DeepseekV41ForCausalLM"):
+                target_classes.append(_dsv41_vl.DeepseekV41ForCausalLM)
+            if hasattr(_dsv41_vl, "DeepseekV41VLForConditionalGeneration"):
+                target_classes.append(_dsv41_vl.DeepseekV41VLForConditionalGeneration)
+        except Exception:
+            pass
+
+        def _wrap_cls(cls):
+            if getattr(cls, "_lex4_v54_glue_overlay", False):
+                return
+            _orig_load = cls.load_weights
+
+            def _v54_load_weights(self_m, weights):
+                with safe_open(ov_path, framework="pt", device="cpu") as sf:
+                    ov_keys = list(sf.keys())
+                    key_map: dict[str, str] = {}
+                    for k in ov_keys:
+                        for kk in (k, k.removeprefix("model."), f"model.{k.removeprefix('model.')}"):
+                            kk_dp = kk.replace(".shared_experts.w2.", ".shared_experts.down_proj.")
+                            for base_k in (kk, kk_dp):
+                                key_map[base_k] = k
+                                if base_k.endswith(".scale"):
+                                    key_map[base_k[:-6] + ".weight_scale_inv"] = k
+                                    key_map[base_k[:-6] + ".weight_scale"] = k
+                    applied: set[str] = set()
+
+                    def _gen():
+                        for name, w in weights:
+                            ov_k = key_map.get(name) or key_map.get(name.removeprefix("model."))
+                            if ov_k is not None:
+                                applied.add(ov_k)
+                                yield name, sf.get_tensor(ov_k)
+                            else:
+                                yield name, w
+
+                    res = _orig_load(self_m, _gen())
+                if applied:
+                    if len(applied) != len(ov_keys):
+                        missing = sorted(set(ov_keys) - applied)[:8]
+                        raise RuntimeError(
+                            f"GlueOverlay partial match: applied {len(applied)}/{len(ov_keys)} tensors "
+                            f"(sample missing={missing})"
+                        )
+                    print(
+                        f"[lexicon_v4] GlueOverlay applied {len(applied)}/{len(ov_keys)} tensors from {ov_path}",
+                        flush=True,
+                    )
+                return res
+
+            cls.load_weights = _v54_load_weights
+            cls._lex4_v54_glue_overlay = True
+
+        for _c in target_classes:
+            _wrap_cls(_c)
+        return [f"GlueOverlay({os.path.basename(ov_path)})"]
+    except Exception as exc:
+        print(f"[lexicon_v4] WARNING: GlueOverlay hook skipped: {exc}", flush=True)
+        return []
+
+
+def _install_dspark_trace_dumper_hook() -> list[str]:
+    """Opt-in eager-replay dumper for F2 DSpark self-distillation (`aux_hidden` + exact top-64 target logp).
+
+    Only active when `LEX4_DUMP_DSPARK_TRACE_DIR` is set AND `<dir>/ARM` exists, so boot/warmup/profiling
+    passes write zero files.
+    """
+    dump_dir = (env_get("LEX4_DUMP_DSPARK_TRACE_DIR", "", "") or "").strip()
+    if not dump_dir:
+        return []
+    import os
+    from pathlib import Path
+
+    try:
+        from vllm.models.deepseek_v41.nvidia import model as _dsv41_m
+
+        cls = _dsv41_m.DeepseekV41LLMForCausalLM
+        if getattr(cls, "_lex4_v53_trace_dump", False):
+            return []
+        _orig_fwd = cls.forward
+        out_root = Path(dump_dir)
+        out_root.mkdir(parents=True, exist_ok=True)
+        topk = int(env_get("LEX4_DUMP_DSPARK_TOPK", "", "64") or "64")
+        min_t = int(env_get("LEX4_DUMP_DSPARK_MIN_T", "", "32") or "32")
+        state = {"chunk_id": 0, "total_tokens": 0}
+
+        def _v53_trace_fwd(self_m, input_ids, positions, *args, **kwargs):
+            # Ensure target always returns DSpark aux hidden states [37, 38, 39] even without spec config
+            inner = getattr(self_m, "model", None)
+            if inner is not None and not getattr(inner, "aux_hidden_state_layers", None):
+                t_ids = tuple(getattr(getattr(inner, "config", None), "dspark_target_layer_ids", None) or (37, 38, 39))
+                if hasattr(self_m, "set_aux_hidden_state_layers"):
+                    self_m.set_aux_hidden_state_layers(list(t_ids))
+                else:
+                    inner.aux_hidden_state_layers = t_ids
+            out = _orig_fwd(self_m, input_ids, positions, *args, **kwargs)
+            if (
+                not torch.cuda.is_current_stream_capturing()
+                and input_ids is not None
+                and positions is not None
+                and int(input_ids.shape[0]) >= min_t
+                and os.path.exists(out_root / "ARM")
+                and isinstance(out, tuple)
+                and len(out) == 2
+                and isinstance(out[0], torch.Tensor)
+                and isinstance(out[1], (list, tuple))
+                and len(out[1]) == 3
+            ):
+                hs, aux_list = out
+                T = int(hs.shape[0])
+                if T == int(input_ids.shape[0]) and int(positions.max().item()) > 0:
+                    with torch.inference_mode():
+                        top_idx = torch.empty((T, topk), dtype=torch.int32, device="cpu")
+                        top_lp = torch.empty((T, topk), dtype=torch.float16, device="cpu")
+                        bs = 256
+                        for s in range(0, T, bs):
+                            e = min(T, s + bs)
+                            logits = self_m.compute_logits(hs[s:e])
+                            lp = torch.log_softmax(logits.float(), dim=-1)
+                            vals, idx = torch.topk(lp, k=topk, dim=-1)
+                            top_idx[s:e].copy_(idx.to(torch.int32).cpu())
+                            top_lp[s:e].copy_(vals.to(torch.float16).cpu())
+                        aux_cpu = torch.stack([a.detach() for a in aux_list], dim=1).to(torch.bfloat16).cpu()
+                        cid = state["chunk_id"]
+                        state["chunk_id"] += 1
+                        state["total_tokens"] += T
+                        payload = {
+                            "input_ids": input_ids.detach().to(torch.int32).cpu(),
+                            "positions": positions.detach().to(torch.int32).cpu(),
+                            "aux_hidden": aux_cpu,
+                            "top_idx": top_idx,
+                            "top_logp": top_lp,
+                        }
+                        tmp_p = out_root / f"trace_{cid:05d}.pt.tmp"
+                        fin_p = out_root / f"trace_{cid:05d}.pt"
+                        torch.save(payload, tmp_p)
+                        tmp_p.rename(fin_p)
+                        if cid % 10 == 0:
+                            print(
+                                f"[lexicon_v4] DSparkTrace dumped chunk={cid} T={T} total={state['total_tokens']:,}",
+                                flush=True,
+                            )
+            return out
+
+        cls.forward = _v53_trace_fwd
+        cls._lex4_v53_trace_dump = True
+        return [f"DSparkTraceDump({dump_dir},k={topk})"]
+    except Exception as exc:
+        print(f"[lexicon_v4] WARNING: DSparkTraceDump hook skipped: {exc}", flush=True)
+        return []
+
+
+def _install_fisher_probe_hook() -> list[str]:
+    """Opt-in forward-only Hutchinson Fisher KL probe (`LEX4_FISHER_PROBE_CTRL=/path/to/ctrl.json`)."""
+    ctrl_path = (env_get("LEX4_FISHER_PROBE_CTRL", "", "") or "").strip()
+    if not ctrl_path:
+        return []
+    import json as _json
+    import os
+
+    try:
+        from vllm.models.deepseek_v41.nvidia import model as _dsv41_m
+
+        cls = _dsv41_m.DeepseekV41LLMForCausalLM
+        if getattr(cls, "_lex4_v54_fisher", False):
+            return []
+        _orig_fwd = cls.forward
+        f_state: dict[str, Any] = {"clean_lp": None, "clean_T": 0, "last_id": None}
+
+        def _v54_fisher_fwd(self_m, input_ids, positions, *args, **kwargs):
+            if (
+                torch.cuda.is_current_stream_capturing()
+                or input_ids is None
+                or positions is None
+                or int(input_ids.shape[0]) < 32
+                or not os.path.isfile(ctrl_path)
+            ):
+                return _orig_fwd(self_m, input_ids, positions, *args, **kwargs)
+            try:
+                cfg = _json.loads(open(ctrl_path, "r", encoding="utf-8").read())
+            except Exception:
+                return _orig_fwd(self_m, input_ids, positions, *args, **kwargs)
+            req_id = cfg.get("id")
+            if req_id is None or req_id == f_state["last_id"]:
+                return _orig_fwd(self_m, input_ids, positions, *args, **kwargs)
+            if int(positions.max().item()) <= 0:
+                return _orig_fwd(self_m, input_ids, positions, *args, **kwargs)
+            layer_idx = int(cfg.get("layer", -1))
+            sigma = float(cfg.get("sigma", 0.05))
+            seed = int(cfg.get("seed", 0))
+            out_file = str(cfg.get("out", "/tmp/lex4_fisher_out.jsonl"))
+
+            handle = None
+            inj_flag = [False]
+            if 0 <= layer_idx < len(self_m.model.layers):
+                ffn_mod = self_m.model.layers[layer_idx].ffn
+
+                def _add_noise(_mod, _inp, output):
+                    if isinstance(output, torch.Tensor):
+                        g = torch.Generator(device=output.device)
+                        g.manual_seed(seed + layer_idx * 1009)
+                        # Per-token RMS-relative Gaussian perturbation -> true SQNR-relative Fisher!
+                        rms = output.float().square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+                        noise = torch.empty(output.shape, dtype=torch.float32, device=output.device).normal_(
+                            0.0, 1.0, generator=g
+                        )
+                        inj_flag[0] = True
+                        return (output.float() + noise * (sigma * rms)).to(output.dtype)
+                    return output
+
+                handle = ffn_mod.register_forward_hook(_add_noise)
+            try:
+                out = _orig_fwd(self_m, input_ids, positions, *args, **kwargs)
+            finally:
+                if handle is not None:
+                    handle.remove()
+
+            hs = out[0] if isinstance(out, tuple) else out
+            T = int(hs.shape[0])
+            f_state["last_id"] = req_id
+            with torch.inference_mode():
+                bs = 128
+                if layer_idx < 0:
+                    chunks = []
+                    for s in range(0, T, bs):
+                        e = min(T, s + bs)
+                        lp = torch.log_softmax(self_m.compute_logits(hs[s:e]).float(), dim=-1)
+                        chunks.append(lp.cpu())
+                    f_state["clean_lp"] = torch.cat(chunks, dim=0)
+                    f_state["clean_T"] = T
+                    rec = {"id": req_id, "layer": -1, "T": T, "kl_mean": 0.0, "tr_F_est": 0.0, "injected": False}
+                elif f_state["clean_lp"] is not None and f_state["clean_T"] == T:
+                    kls = []
+                    clean_cpu = f_state["clean_lp"]
+                    for s in range(0, T, bs):
+                        e = min(T, s + bs)
+                        lp_p = torch.log_softmax(self_m.compute_logits(hs[s:e]).float(), dim=-1)
+                        lp_c = clean_cpu[s:e].to(lp_p.device, dtype=torch.float32)
+                        p_c = torch.exp(lp_c)
+                        kl = (p_c * (lp_c - lp_p)).sum(dim=-1).clamp_min(0.0)
+                        kls.append(kl.cpu())
+                    kl_all = torch.cat(kls, dim=0)
+                    kl_mean = float(kl_all.mean().item())
+                    kl_p95 = float(torch.quantile(kl_all, 0.95).item())
+                    rec = {
+                        "id": req_id,
+                        "layer": layer_idx,
+                        "sigma": sigma,
+                        "seed": seed,
+                        "T": T,
+                        "injected": bool(inj_flag[0]),
+                        "kl_mean": kl_mean,
+                        "kl_p95": kl_p95,
+                        "tr_F_est": (2.0 * kl_mean) / max(sigma * sigma, 1e-12),
+                    }
+                else:
+                    rec = {"id": req_id, "layer": layer_idx, "error": f"clean_T={f_state['clean_T']}!=T={T}"}
+                with open(out_file, "a", encoding="utf-8") as fh:
+                    fh.write(_json.dumps(rec) + "\n")
+            return out
+
+        cls.forward = _v54_fisher_fwd
+        cls._lex4_v54_fisher = True
+        return [f"FisherProbe({ctrl_path})"]
+    except Exception as exc:
+        print(f"[lexicon_v4] WARNING: FisherProbe hook skipped: {exc}", flush=True)
+        return []
+
+
 def install_v502_hooks() -> list[str]:
     """Install all zero-loss v50.2/v51 DeepSeek-V4.1 SM120/SM121a runtime optimizations (idempotent)."""
     if _V502_STATE["hooked"]:
@@ -1838,6 +2175,10 @@ def install_v502_hooks() -> list[str]:
     enabled.extend(_install_dsv41_reasoning_effort_hook())
     enabled.extend(_install_hybrid_embed_hook())
     enabled.extend(_install_lazy_vision_offload_hook())
+    enabled.extend(_install_dspark_overlay_hook())
+    enabled.extend(_install_glue_overlay_hook())
+    enabled.extend(_install_dspark_trace_dumper_hook())
+    enabled.extend(_install_fisher_probe_hook())
     if enabled:
         print(f"[lexicon_v4] v50.2/v51 zero-loss hooks armed: {enabled}", flush=True)
     return enabled
