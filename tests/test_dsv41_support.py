@@ -380,3 +380,74 @@ def test_cuda_dsv41_shape_trellis_v3_and_odirect_pager(tmp_path: Path):
         assert max_diff < 1e-3, f"O_DIRECT paged exact mismatch vs unpaged: max_diff={max_diff}"
     finally:
         gp.stop()
+
+
+def test_dsv41_reasoning_effort_normalization():
+    from lex4.engine.v502_hooks import _normalize_dsv41_chat_kwargs
+
+    # low / minimal / none without explicit enable_thinking -> chat mode (enable_thinking=False)
+    for eff in ("none", "minimal", "low", "LOW"):
+        got = _normalize_dsv41_chat_kwargs(
+            {"reasoning_effort": eff, "enable_thinking": True},
+            user_kwargs=None,
+            low_is_chat=True,
+        )
+        assert got["enable_thinking"] is False
+        assert got["reasoning_effort"] == eff.lower()
+
+    # Proxy-injected chat_template_kwargs.reasoning_effort="low" (no enable_thinking) -> chat mode
+    got_proxy = _normalize_dsv41_chat_kwargs(
+        {"reasoning_effort": "low", "clear_thinking": False},
+        user_kwargs={"reasoning_effort": "low", "clear_thinking": False},
+        low_is_chat=True,
+    )
+    assert got_proxy["enable_thinking"] is False
+
+    # medium / high / xhigh / max stay in thinking mode
+    for eff in ("medium", "high", "xhigh", "max"):
+        got = _normalize_dsv41_chat_kwargs(
+            {"reasoning_effort": eff, "enable_thinking": True},
+            user_kwargs=None,
+            low_is_chat=True,
+        )
+        assert got["enable_thinking"] is True
+        assert got["reasoning_effort"] == eff
+
+    # Direct request omitting both reasoning_effort and enable_thinking stays untouched (stock thinking=True)
+    got_default = _normalize_dsv41_chat_kwargs(
+        {"add_generation_prompt": True},
+        user_kwargs=None,
+        low_is_chat=True,
+    )
+    assert "enable_thinking" not in got_default
+
+    # Explicit caller enable_thinking=True overrides low->chat
+    got_opt_in = _normalize_dsv41_chat_kwargs(
+        {"reasoning_effort": "low", "enable_thinking": True},
+        user_kwargs={"enable_thinking": True},
+        low_is_chat=True,
+    )
+    assert got_opt_in["enable_thinking"] is True
+
+    # Explicit caller thinking=False overrides vLLM's auto-injected enable_thinking=True
+    got_opt_out = _normalize_dsv41_chat_kwargs(
+        {"reasoning_effort": "high", "thinking": False, "enable_thinking": True},
+        user_kwargs={"thinking": False},
+        low_is_chat=True,
+    )
+    assert got_opt_out["enable_thinking"] is False
+
+    # When low_is_chat=False, only "none" disables thinking
+    got_low_think = _normalize_dsv41_chat_kwargs(
+        {"reasoning_effort": "low", "enable_thinking": True},
+        user_kwargs=None,
+        low_is_chat=False,
+    )
+    assert got_low_think["enable_thinking"] is True
+    got_none_off = _normalize_dsv41_chat_kwargs(
+        {"reasoning_effort": "none", "enable_thinking": True},
+        user_kwargs=None,
+        low_is_chat=False,
+    )
+    assert got_none_off["enable_thinking"] is False
+

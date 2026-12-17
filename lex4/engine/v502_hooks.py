@@ -19,6 +19,11 @@ All hooks live cleanly inside Lex4 (zero vLLM container file edits) and preserve
   5. `LEX4_REPLAY_TEXT_SKIP_TAIL=1`:
        Enables per-request text-only `_skip_tail_min_remaining` on `DeepseekV41ModelState` while
        preserving unmodified behavior on multimodal/vision requests (-350 to -420 ms/chunk prefill).
+  6. `LEX4_DSV41_LOW_IS_CHAT=1` (DeepSeek-V4.1 only):
+       Maps `reasoning_effort` in `("none", "minimal", "low")` to DeepSeek-V4.1 native `chat` mode
+       (`thinking=False`, zero hidden reasoning tokens) across both prompt rendering and parser
+       decoding, adds OpenAI-standard `"medium"` (budget=35) and `"minimal"` (budget=10) to
+       `REASONING_EFFORT_MAPPINGS`, and preserves explicit `chat_template_kwargs.enable_thinking`.
 """
 from __future__ import annotations
 
@@ -33,6 +38,7 @@ from ._env import env_get
 _V502_STATE: dict[str, Any] = {
     "hooked": False,
     "ext": None,
+    "dsv41_active": False,
 }
 _IDX_TLS = threading.local()
 
@@ -537,6 +543,241 @@ def _install_replay_text_skip_tail_hook() -> list[str]:
         return []
 
 
+def _normalize_dsv41_chat_kwargs(
+    chat_kwargs: dict[str, Any],
+    user_kwargs: dict[str, Any] | None,
+    *,
+    low_is_chat: bool,
+) -> dict[str, Any]:
+    """Synchronize DeepSeek-V4.1 `enable_thinking` and `reasoning_effort` across renderer & parser.
+
+    - Leaves requests untouched when the caller explicitly passed `enable_thinking` or `thinking`
+      in `user_kwargs` (except syncing `enable_thinking = bool(thinking)` if only `thinking` was set,
+      preventing vLLM's `build_chat_params` from overriding an explicit `thinking=False`).
+    - When `low_is_chat=True` and caller did not explicitly request thinking, maps
+      `reasoning_effort in ("none", "minimal", "low")` -> `enable_thinking = False` (native `chat`
+      mode, 0 hidden reasoning tokens).
+    - Normalizes string `reasoning_effort` to lowercase so `"Low"` / `"MEDIUM"` never fail validation.
+    """
+    out = dict(chat_kwargs)
+    raw_user = user_kwargs if isinstance(user_kwargs, dict) else {}
+
+    eff = out.get("reasoning_effort")
+    if isinstance(eff, str):
+        eff_norm = eff.strip().lower()
+        if eff_norm != eff:
+            out["reasoning_effort"] = eff_norm
+        eff = eff_norm
+
+    has_explicit_et = "enable_thinking" in raw_user
+    has_explicit_th = "thinking" in raw_user
+
+    if has_explicit_th and not has_explicit_et:
+        out["enable_thinking"] = bool(raw_user["thinking"])
+    elif not has_explicit_et and not has_explicit_th:
+        chat_efforts = ("none", "minimal", "low") if low_is_chat else ("none",)
+        if isinstance(eff, str) and eff in chat_efforts:
+            out["enable_thinking"] = False
+
+    return out
+
+
+def _install_dsv41_reasoning_effort_hook() -> list[str]:
+    """Fix DeepSeek-V4.1 `reasoning_effort` semantics cleanly inside Lex4 (zero vLLM file edits).
+
+    Stock vLLM maps `reasoning_effort="low"` to budget `50/100` with `enable_thinking=True` and
+    rejects `"medium"` / `"minimal"` with HTTP 400. When DeepSeek-V4.1 is active:
+      - Adds `"minimal"`, `"medium"` (default 35 via `LEX4_DSV41_MEDIUM_BUDGET`), and `"none"`
+        to `REASONING_EFFORT_MAPPINGS` (preserving stock `"high": 75, "xhigh": 75, "max": 100`).
+      - When `LEX4_DSV41_LOW_IS_CHAT=1` (default), maps `reasoning_effort` in
+        `("none", "minimal", "low")` to `enable_thinking=False` (`thinking_mode="chat"`) in
+        `build_chat_params`, `DeepseekV41Tokenizer.apply_chat_template`, and `DeepSeekV4Parser`
+        unless the caller explicitly set `enable_thinking` or `thinking` in `chat_template_kwargs`.
+      - Strictly isolated to DeepSeek-V4.1 via `_V502_STATE["dsv41_active"]` (zero effect on
+        Qwen4, GLM, or any other model family).
+    """
+    low_is_chat = env_get("LEX4_DSV41_LOW_IS_CHAT", "LEXICON_DSV41_LOW_IS_CHAT", "1") != "0"
+    med_budget = max(
+        1,
+        min(
+            100,
+            int(env_get("LEX4_DSV41_MEDIUM_BUDGET", "LEXICON_DSV41_MEDIUM_BUDGET", "35") or "35"),
+        ),
+    )
+    low_budget_default = "15" if low_is_chat else "50"
+    low_budget = max(
+        1,
+        min(
+            100,
+            int(
+                env_get("LEX4_DSV41_LOW_BUDGET", "LEXICON_DSV41_LOW_BUDGET", low_budget_default)
+                or low_budget_default
+            ),
+        ),
+    )
+
+    hooked_any = False
+
+    try:
+        from vllm.tokenizers import deepseek_v41 as _ds_tok
+        from vllm.tokenizers import deepseek_v41_encoding as _ds_enc
+
+        extra_map = {
+            "none": 1,
+            "minimal": 10,
+            "low": low_budget,
+            "medium": med_budget,
+        }
+        _ds_enc.REASONING_EFFORT_MAPPINGS.update(extra_map)
+        tok_map = getattr(_ds_tok, "REASONING_EFFORT_MAPPINGS", None)
+        if isinstance(tok_map, dict) and tok_map is not _ds_enc.REASONING_EFFORT_MAPPINGS:
+            tok_map.update(extra_map)
+
+        if not getattr(_ds_tok, "_lex4_dsv41_effort_hook", False):
+            _orig_get_tok = _ds_tok.get_deepseek_v41_tokenizer
+
+            def _lex4_get_deepseek_v41_tokenizer(tokenizer):
+                _V502_STATE["dsv41_active"] = True
+                wrapped = _orig_get_tok(tokenizer)
+                cls = wrapped.__class__
+                if not getattr(cls, "_lex4_dsv41_apply_hook", False):
+                    _orig_apply = cls.apply_chat_template
+
+                    def _lex4_apply_chat_template(
+                        self,
+                        messages,
+                        tools=None,
+                        image_order=None,
+                        **kwargs,
+                    ):
+                        eff = kwargs.get("reasoning_effort")
+                        if isinstance(eff, str):
+                            eff_norm = eff.strip().lower()
+                            kwargs["reasoning_effort"] = eff_norm
+                            if (
+                                low_is_chat
+                                and eff_norm in ("none", "minimal", "low")
+                                and "enable_thinking" not in kwargs
+                                and "thinking" not in kwargs
+                            ):
+                                kwargs["enable_thinking"] = False
+                        return _orig_apply(
+                            self,
+                            messages,
+                            tools=tools,
+                            image_order=image_order,
+                            **kwargs,
+                        )
+
+                    cls.apply_chat_template = _lex4_apply_chat_template
+                    cls._lex4_dsv41_apply_hook = True
+                return wrapped
+
+            _ds_tok.get_deepseek_v41_tokenizer = _lex4_get_deepseek_v41_tokenizer
+            _ds_tok._lex4_dsv41_effort_hook = True
+        hooked_any = True
+    except Exception:
+        pass
+
+    try:
+        from vllm.renderers import deepseek_v4 as _ds_ren
+
+        ren_base = getattr(_ds_ren, "DeepseekV4Renderer", None)
+        ren_v41 = getattr(_ds_ren, "DeepseekV41Renderer", None)
+        if ren_base is not None and not getattr(ren_base, "_lex4_dsv41_effort_hook", False):
+            _orig_ren_init = ren_base.__init__
+
+            def _lex4_ren_init(self, *args, **kwargs):
+                if ren_v41 is not None and isinstance(self, ren_v41):
+                    _V502_STATE["dsv41_active"] = True
+                return _orig_ren_init(self, *args, **kwargs)
+
+            ren_base.__init__ = _lex4_ren_init
+            ren_base._lex4_dsv41_effort_hook = True
+            hooked_any = True
+    except Exception:
+        pass
+
+    try:
+        from vllm.parser import deepseek_v4 as _ds_par
+
+        par_cls = getattr(_ds_par, "DeepSeekV4Parser", None)
+        if par_cls is not None and not getattr(par_cls, "_lex4_dsv41_effort_hook", False):
+            _orig_par_init = par_cls.__init__
+
+            def _lex4_par_init(self, tokenizer, tools=None, **kwargs):
+                ck = kwargs.get("chat_template_kwargs")
+                if isinstance(ck, dict):
+                    eff = ck.get("reasoning_effort")
+                    if (
+                        low_is_chat
+                        and isinstance(eff, str)
+                        and eff.strip().lower() in ("none", "minimal", "low")
+                        and "enable_thinking" not in ck
+                        and "thinking" not in ck
+                    ):
+                        ck_copy = dict(ck)
+                        ck_copy["enable_thinking"] = False
+                        kwargs["chat_template_kwargs"] = ck_copy
+                return _orig_par_init(self, tokenizer, tools, **kwargs)
+
+            par_cls.__init__ = _lex4_par_init
+            par_cls._lex4_dsv41_effort_hook = True
+            hooked_any = True
+    except Exception:
+        pass
+
+    for _mod_path, _cls_name in (
+        ("vllm.entrypoints.openai.chat_completion.protocol", "ChatCompletionRequest"),
+        ("vllm.entrypoints.openai.responses.protocol", "ResponsesRequest"),
+    ):
+        try:
+            import importlib
+
+            _mod = importlib.import_module(_mod_path)
+            _req_cls = getattr(_mod, _cls_name, None)
+            if _req_cls is not None and not getattr(_req_cls, "_lex4_dsv41_effort_hook", False):
+                _orig_build = _req_cls.build_chat_params
+
+                def _make_build_wrapper(orig_fn):
+                    def _lex4_build_chat_params(
+                        self,
+                        default_template,
+                        default_template_content_format,
+                        reasoning_effort_map=None,
+                    ):
+                        cp = orig_fn(
+                            self,
+                            default_template,
+                            default_template_content_format,
+                            reasoning_effort_map=reasoning_effort_map,
+                        )
+                        if _V502_STATE["dsv41_active"] and isinstance(cp.chat_template_kwargs, dict):
+                            from dataclasses import replace
+
+                            new_ck = _normalize_dsv41_chat_kwargs(
+                                cp.chat_template_kwargs,
+                                getattr(self, "chat_template_kwargs", None),
+                                low_is_chat=low_is_chat,
+                            )
+                            if new_ck != cp.chat_template_kwargs:
+                                return replace(cp, chat_template_kwargs=new_ck)
+                        return cp
+
+                    return _lex4_build_chat_params
+
+                _req_cls.build_chat_params = _make_build_wrapper(_orig_build)
+                _req_cls._lex4_dsv41_effort_hook = True
+                hooked_any = True
+        except Exception:
+            pass
+
+    if not hooked_any:
+        return []
+    mode_tag = "low->chat" if low_is_chat else f"low={low_budget}"
+    return [f"DSV41EffortFix({mode_tag},med={med_budget})"]
+
+
 def install_v502_hooks() -> list[str]:
     """Install all zero-loss v50.2 DeepSeek-V4.1 SM120/SM121a runtime optimizations (idempotent)."""
     if _V502_STATE["hooked"]:
@@ -548,6 +789,7 @@ def install_v502_hooks() -> list[str]:
     enabled.extend(_install_sm120_sparse_mla_hook())
     enabled.extend(_install_sm120_indexer_hooks())
     enabled.extend(_install_replay_text_skip_tail_hook())
+    enabled.extend(_install_dsv41_reasoning_effort_hook())
     if enabled:
         print(f"[lexicon_v4] v50.2 zero-loss hooks armed: {enabled}", flush=True)
     return enabled
