@@ -451,3 +451,39 @@ def test_dsv41_reasoning_effort_normalization():
     )
     assert got_none_off["enable_thinking"] is False
 
+
+def test_dsv41_chat_sampling_defaults():
+    from lex4.engine.v502_hooks import (
+        _apply_dsv41_chat_sampling_defaults,
+        _is_dsv41_chat_request,
+        _parse_opt_float,
+    )
+
+    assert _is_dsv41_chat_request("low", None, low_is_chat=True) is True
+    assert _is_dsv41_chat_request("minimal", None, low_is_chat=True) is True
+    assert _is_dsv41_chat_request(None, {"reasoning_effort": "low"}, low_is_chat=True) is True
+    assert _is_dsv41_chat_request("high", {"enable_thinking": False}, low_is_chat=True) is True
+    assert _is_dsv41_chat_request("low", {"enable_thinking": True}, low_is_chat=True) is False
+    assert _is_dsv41_chat_request("medium", None, low_is_chat=True) is False
+    assert _is_dsv41_chat_request("high", None, low_is_chat=True) is False
+    assert _is_dsv41_chat_request(None, None, low_is_chat=True) is False
+    assert _is_dsv41_chat_request("low", None, low_is_chat=False) is False
+
+    # Fills unset or unclipped 1.0 server defaults, preserves non-1.0 server overrides
+    assert _apply_dsv41_chat_sampling_defaults({}, chat_temp=0.4, chat_top_p=0.95) == {
+        "temperature": 0.4,
+        "top_p": 0.95,
+    }
+    assert _apply_dsv41_chat_sampling_defaults(
+        {"temperature": 1.0, "top_p": 1.0}, chat_temp=0.4, chat_top_p=0.95
+    ) == {"temperature": 0.4, "top_p": 0.95}
+    assert _apply_dsv41_chat_sampling_defaults(
+        {"temperature": 0.2, "top_p": 0.9}, chat_temp=0.4, chat_top_p=0.95
+    ) == {"temperature": 0.2, "top_p": 0.9}
+
+    assert _parse_opt_float("0.4", lo=0.0, hi=2.0) == 0.4
+    assert _parse_opt_float("0.0", lo=0.0, hi=2.0) == 0.0
+    assert _parse_opt_float("off", lo=0.0, hi=2.0) is None
+    assert _parse_opt_float("-1", lo=0.0, hi=2.0) is None
+
+

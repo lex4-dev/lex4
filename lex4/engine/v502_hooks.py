@@ -23,7 +23,9 @@ All hooks live cleanly inside Lex4 (zero vLLM container file edits) and preserve
        Maps `reasoning_effort` in `("none", "minimal", "low")` to DeepSeek-V4.1 native `chat` mode
        (`thinking=False`, zero hidden reasoning tokens) across both prompt rendering and parser
        decoding, adds OpenAI-standard `"medium"` (budget=35) and `"minimal"` (budget=10) to
-       `REASONING_EFFORT_MAPPINGS`, and preserves explicit `chat_template_kwargs.enable_thinking`.
+       `REASONING_EFFORT_MAPPINGS`, applies crisp default `chat`-mode sampling (`temperature=0.4`,
+       `top_p=0.95` via `LEX4_DSV41_CHAT_TEMP` / `LEX4_DSV41_CHAT_TOP_P` when caller omits them),
+       and preserves explicit `chat_template_kwargs.enable_thinking` and caller sampling params.
 """
 from __future__ import annotations
 
@@ -582,6 +584,60 @@ def _normalize_dsv41_chat_kwargs(
     return out
 
 
+def _is_dsv41_chat_request(
+    reasoning_effort: Any,
+    chat_template_kwargs: dict[str, Any] | None,
+    *,
+    low_is_chat: bool,
+) -> bool:
+    """Return True iff a DeepSeek-V4.1 request resolves to `chat` mode (`thinking=False`)."""
+    raw_user = chat_template_kwargs if isinstance(chat_template_kwargs, dict) else {}
+    if "enable_thinking" in raw_user:
+        return not bool(raw_user["enable_thinking"])
+    if "thinking" in raw_user:
+        return not bool(raw_user["thinking"])
+    eff = reasoning_effort if reasoning_effort is not None else raw_user.get("reasoning_effort")
+    if isinstance(eff, str):
+        eff_norm = eff.strip().lower()
+        chat_efforts = ("none", "minimal", "low") if low_is_chat else ("none",)
+        return eff_norm in chat_efforts
+    return False
+
+
+def _apply_dsv41_chat_sampling_defaults(
+    default_sampling_params: dict[str, Any] | None,
+    *,
+    chat_temp: float | None,
+    chat_top_p: float | None,
+) -> dict[str, Any]:
+    """Return server-default sampling dict with crisp DeepSeek-V4.1 `chat`-mode defaults.
+
+    Only fills in `temperature` / `top_p` when the server default is unset or unclipped `1.0`,
+    and never overrides an explicit per-request `temperature` or `top_p` from the caller.
+    """
+    dsp = dict(default_sampling_params) if isinstance(default_sampling_params, dict) else {}
+    if chat_temp is not None and dsp.get("temperature") in (None, 1.0):
+        dsp["temperature"] = chat_temp
+    if chat_top_p is not None and dsp.get("top_p") in (None, 1.0):
+        dsp["top_p"] = chat_top_p
+    return dsp
+
+
+def _parse_opt_float(raw: str | None, *, lo: float, hi: float) -> float | None:
+    if raw is None:
+        return None
+    s = raw.strip().lower()
+    if not s or s in ("off", "none", "false", "disabled"):
+        return None
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    if v < lo or v > hi:
+        return None
+    return v
+
+
 def _install_dsv41_reasoning_effort_hook() -> list[str]:
     """Fix DeepSeek-V4.1 `reasoning_effort` semantics cleanly inside Lex4 (zero vLLM file edits).
 
@@ -614,6 +670,16 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
                 or low_budget_default
             ),
         ),
+    )
+    chat_temp = _parse_opt_float(
+        env_get("LEX4_DSV41_CHAT_TEMP", "LEXICON_DSV41_CHAT_TEMP", "0.4"),
+        lo=0.0,
+        hi=2.0,
+    )
+    chat_top_p = _parse_opt_float(
+        env_get("LEX4_DSV41_CHAT_TOP_P", "LEXICON_DSV41_CHAT_TOP_P", "0.95"),
+        lo=0.01,
+        hi=1.0,
     )
 
     hooked_any = False
@@ -767,6 +833,43 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
                     return _lex4_build_chat_params
 
                 _req_cls.build_chat_params = _make_build_wrapper(_orig_build)
+
+                if (chat_temp is not None or chat_top_p is not None) and hasattr(
+                    _req_cls, "to_sampling_params"
+                ):
+                    _orig_to_sp = _req_cls.to_sampling_params
+                    _is_resp = _cls_name == "ResponsesRequest"
+
+                    def _make_sp_wrapper(orig_sp_fn, is_resp: bool):
+                        def _lex4_to_sampling_params(
+                            self,
+                            max_tokens,
+                            default_sampling_params=None,
+                        ):
+                            if _V502_STATE["dsv41_active"]:
+                                if is_resp:
+                                    r_obj = getattr(self, "reasoning", None)
+                                    req_eff = getattr(r_obj, "effort", None) if r_obj is not None else None
+                                else:
+                                    req_eff = getattr(self, "reasoning_effort", None)
+                                if _is_dsv41_chat_request(
+                                    req_eff,
+                                    getattr(self, "chat_template_kwargs", None),
+                                    low_is_chat=low_is_chat,
+                                ):
+                                    default_sampling_params = _apply_dsv41_chat_sampling_defaults(
+                                        default_sampling_params,
+                                        chat_temp=chat_temp,
+                                        chat_top_p=chat_top_p,
+                                    )
+                            if default_sampling_params is None and not is_resp:
+                                default_sampling_params = {}
+                            return orig_sp_fn(self, max_tokens, default_sampling_params)
+
+                        return _lex4_to_sampling_params
+
+                    _req_cls.to_sampling_params = _make_sp_wrapper(_orig_to_sp, _is_resp)
+
                 _req_cls._lex4_dsv41_effort_hook = True
                 hooked_any = True
         except Exception:
@@ -775,7 +878,10 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
     if not hooked_any:
         return []
     mode_tag = "low->chat" if low_is_chat else f"low={low_budget}"
-    return [f"DSV41EffortFix({mode_tag},med={med_budget})"]
+    samp_tag = ""
+    if chat_temp is not None or chat_top_p is not None:
+        samp_tag = f",chat_t={chat_temp}/p={chat_top_p}"
+    return [f"DSV41EffortFix({mode_tag},med={med_budget}{samp_tag})"]
 
 
 def install_v502_hooks() -> list[str]:
