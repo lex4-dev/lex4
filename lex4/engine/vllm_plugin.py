@@ -370,6 +370,9 @@ def _wrap_router_for_pager(router, rt_layer, global_pager) -> None:
     scoring_func = str(getattr(router, "scoring_func", "softmax") or "softmax")
     _raw_bias = getattr(router, "e_score_correction_bias", None)
     bias = _raw_bias.detach() if isinstance(_raw_bias, torch.Tensor) else None
+    _raw_bvl = getattr(router, "bias_vl", None)
+    bias_vl = _raw_bvl.detach() if isinstance(_raw_bvl, torch.Tensor) else None
+    img_lo = int(getattr(router, "image_sentinel_lo", 0) or 0)
     renormalize = bool(getattr(router, "renormalize", True))
     scale = float(getattr(router, "routed_scaling_factor", 1.0))
     n_group = int(getattr(router, "num_expert_group", 0) or 0)
@@ -379,11 +382,16 @@ def _wrap_router_for_pager(router, rt_layer, global_pager) -> None:
     lp = rt_layer.pager
     assert lp is not None
     miss_thr = float(env_get("LEX4_DECODE_MISS_THR", "LEXICON_V4_DECODE_MISS_THR", "0.15"))
+    rank1_thr = float(env_get("LEX4_DECODE_RANK1_MISS_THR", "LEXICON_V4_DECODE_RANK1_MISS_THR", "0.0"))
+    zd_global = env_get("LEX4_MISS_ZERO_DROP", "LEXICON_V4_MISS_ZERO_DROP", "0") != "0"
+    zd_exempt_raw = (env_get("LEX4_ZERO_DROP_EXEMPT_LAYERS", "LEXICON_V4_ZERO_DROP_EXEMPT_LAYERS", "") or "").strip()
+    zd_exempt = {int(x) for x in zd_exempt_raw.split(",") if x.strip().isdigit()} if zd_exempt_raw else set()
     dev = rt_layer.device
     c0 = torch.tensor(0, dtype=torch.int32, device=dev)
     c1 = torch.tensor(1, dtype=torch.int32, device=dev)
     c2 = torch.tensor(2, dtype=torch.int32, device=dev)
     layer_idx = rt_layer.layer_index
+    layer_zero_drop = zd_global and (layer_idx not in zd_exempt)
     wss = _STATE.get("workspaces") or {}
     ws_alive = next(iter(wss.values())).alive_mask if wss else None
 
@@ -394,6 +402,7 @@ def _wrap_router_for_pager(router, rt_layer, global_pager) -> None:
             global_pager.commit_ready_on_stream0()
 
         mode = "balanced" if capturing else global_pager.step_mode
+        input_ids = kwargs.get("input_ids")
 
         # Live `exact` mode: 0% routing approximation (un-rerouted top-K + exact sync miss-fetch!)
         if not capturing and mode == "exact":
@@ -402,14 +411,16 @@ def _wrap_router_for_pager(router, rt_layer, global_pager) -> None:
                 lp.prepare_decode_exact(raw_ids, raw_w)
             return raw_w, raw_ids
 
-        # Fast 1-launch incremental warp-shuffle CUDA decode router + resident reroute (~6 us total!):
-        # Replaces BOTH vLLM single_group_topk AND Triton _v4_reroute_resident_kernel (69 us live!).
+        # Fast 1-launch incremental warp-shuffle CUDA decode router + C2 zero-drop / bias_vl (~6 us total!):
         if (T <= 16 or capturing) and not grouped:
             direct = fused_route_resident_cuda(
                 router_logits, rt_layer.e_to_loc_fc1,
-                scoring_func=scoring_func, bias=bias, renormalize=renormalize, scale=scale,
+                scoring_func=scoring_func, bias=bias,
+                bias_vl=bias_vl, input_ids=input_ids, image_sentinel_lo=img_lo,
+                renormalize=renormalize, scale=scale,
                 top_k=top_k, flags_gpu=lp.flags_gpu, mass_gpu=lp.mass_gpu, miss_thr=miss_thr,
                 alive_mask=ws_alive if T <= 64 else None,
+                zero_drop=layer_zero_drop, rank1_miss_thr=rank1_thr,
             )
             if direct is not None:
                 return direct
@@ -424,15 +435,23 @@ def _wrap_router_for_pager(router, rt_layer, global_pager) -> None:
                 lp.prepare_prefill_adaptive(raw_ids, raw_w)
             return reroute_to_resident(
                 router_logits, raw_w, raw_ids, rt_layer.e_to_loc_fc1,
-                scoring_func=scoring_func, bias=bias, renormalize=renormalize, scale=scale,
+                scoring_func=scoring_func, bias=bias,
+                bias_vl=bias_vl, input_ids=input_ids, image_sentinel_lo=img_lo,
+                renormalize=renormalize, scale=scale,
                 n_group=n_group, topk_group=topk_group, top_k=top_k,
-                flags_gpu=None, mass_gpu=None, miss_thr=miss_thr, c0=c0, c1=c1, c2=c2,
+                flags_gpu=None, mass_gpu=None, miss_thr=miss_thr,
+                zero_drop=layer_zero_drop, rank1_miss_thr=0.0,
+                c0=c0, c1=c1, c2=c2,
             )
         return reroute_to_resident(
             router_logits, raw_w, raw_ids, rt_layer.e_to_loc_fc1,
-            scoring_func=scoring_func, bias=bias, renormalize=renormalize, scale=scale,
+            scoring_func=scoring_func, bias=bias,
+            bias_vl=bias_vl, input_ids=input_ids, image_sentinel_lo=img_lo,
+            renormalize=renormalize, scale=scale,
             n_group=n_group, topk_group=topk_group, top_k=top_k,
-            flags_gpu=lp.flags_gpu, mass_gpu=lp.mass_gpu, miss_thr=miss_thr, c0=c0, c1=c1, c2=c2,
+            flags_gpu=lp.flags_gpu, mass_gpu=lp.mass_gpu, miss_thr=miss_thr,
+            zero_drop=layer_zero_drop, rank1_miss_thr=rank1_thr,
+            c0=c0, c1=c1, c2=c2,
         )
 
     router.select_experts = _v4_select_experts

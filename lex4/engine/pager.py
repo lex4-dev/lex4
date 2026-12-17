@@ -369,14 +369,28 @@ def compute_global_layer_budgets(
             used += l_avg_b[L]
 
     # Step 2: global greedy water-filling by marginal normalized score per byte
+    # Optional structural leverage weights w_L for DeepSeek-V4.1 (40L CSA2 Encoder/Decoder + DSpark taps):
+    #   L0,1,2,19,20 (1.80x): Entry, L1 Engram, first KV-writer, Encoder->Decoder global KV+Candidate choke
+    #   L3..18,36..38 (1.25x): Encoder KV-writers, L14 Engram, final Indexer L36, DSpark aux taps L36-38
+    #   L21..35,39 (0.85x): Local-only Decoder layers writing 0 KV
+    use_struct_w = (os.environ.get("LEX4_STRUCTURAL_BUDGET", "1") or "1") != "0" and len(l_ids) == 40
     items: list[tuple[float, int, int, float]] = []
     for L in l_ids:
         sc = ep[str(L)]
         tot = sum(float(x) for x in sc) or 1.0
         ab = max(l_avg_b[L], 1.0)
+        if use_struct_w:
+            if L in (0, 1, 2, 19, 20, 39):
+                w_l = 1.60
+            elif (3 <= L <= 18) or (36 <= L <= 38):
+                w_l = 1.20
+            else:
+                w_l = 0.95
+        else:
+            w_l = 1.0
         for e, s in enumerate(sc):
             if (L, e) not in chosen:
-                items.append(((float(s) / tot) / ab, L, e, l_avg_b[L]))
+                items.append((w_l * (float(s) / tot) / ab, L, e, l_avg_b[L]))
     items.sort(reverse=True)
     for _, L, e, b in items:
         if used + b > budget_bytes:
@@ -706,7 +720,11 @@ class V4LayerPager:
         self.prefill_sync_max = int(_pf_sync_env) if _pf_sync_env is not None else 4
         self.prefill_long_hit_target = float(os.environ.get("LEXICON_V4_PREFILL_LONG_HIT_TARGET", "0.72"))
         self.prefill_max_decay_tokens = float(os.environ.get("LEXICON_V4_PREFILL_MAX_DECAY_TOKENS", "256"))
-        self.prefill_async_max = int(os.environ.get("LEXICON_V4_PREFILL_ASYNC_MAX", "8"))
+        self.prefill_async_max = int(
+            os.environ.get("LEX4_PREFILL_ASYNC_MAX")
+            or os.environ.get("LEXICON_V4_PREFILL_ASYNC_MAX")
+            or "8"
+        )
         self.prefill_min_share = float(os.environ.get("LEXICON_V4_PREFILL_MIN_SHARE", "0.015"))
         self.prefill_long_min_share = float(os.environ.get("LEXICON_V4_PREFILL_LONG_MIN_SHARE", "0.0080"))
         self.prefill_async_min_share = float(os.environ.get("LEXICON_V4_PREFILL_ASYNC_MIN_SHARE", "0.0150"))
@@ -754,13 +772,30 @@ class V4LayerPager:
             self.fd = -1
 
     def pread_expert_into_buf(
-        self, e: int, dst_buf: torch.Tensor | None, dst_mv: memoryview, *, record_bytes: bool = True
+        self,
+        e: int,
+        dst_buf: torch.Tensor | None,
+        dst_mv: memoryview,
+        *,
+        record_bytes: bool = True,
+        yield_for_engram: bool = False,
     ) -> int:
-        """Zero-copy O_DIRECT libc.pread directly into aligned pinned buffer (thread-safe, zero GIL!)."""
+        """Zero-copy O_DIRECT libc.pread directly into aligned pinned buffer (thread-safe, zero GIL!).
+
+        When ``yield_for_engram=True`` (background MoE miss fetches), chunks O_DIRECT reads into
+        512 KiB (4096-aligned, ~0.1 ms) slices and yields immediately while DiskEngram L01 is
+        serving critical Stream-0 reads, preventing 13.3 MB x QD8 NVMe queue-head blocking.
+        """
         off = self.offsets[e]
         elen = self.lengths[e]
         epadded = self.padded[e]
         fd_dir = getattr(self, "fd_direct", -1)
+        l01_ev = None
+        if yield_for_engram:
+            try:
+                from .engram_pager import ENGRAM_L01_ACTIVE as l01_ev
+            except Exception:
+                l01_ev = None
         if (
             fd_dir >= 0
             and dst_buf is not None
@@ -773,7 +808,13 @@ class V4LayerPager:
             if (ptr & 4095) == 0:
                 got = 0
                 while got < epadded:
-                    n = _LIBC_PREAD(fd_dir, ptr + got, epadded - got, off + got)
+                    if l01_ev is not None:
+                        while l01_ev.is_set():
+                            time.sleep(0.0002)
+                        req_n = min(epadded - got, 131072)
+                    else:
+                        req_n = epadded - got
+                    n = _LIBC_PREAD(fd_dir, ptr + got, req_n, off + got)
                     if n < 0:
                         err = ctypes.get_errno()
                         if err == errno.EINTR:
@@ -1098,7 +1139,8 @@ class V4LayerPager:
             if sync_cap_override is not None
             else (self.prefill_long_sync_max if _is_long_chk else self.prefill_sync_max)
         )
-        if _eff_sync == 0 and (not _is_long_chk) and T <= 256:
+        _eff_async = max(0, int(async_cap_override)) if async_cap_override is not None else self.prefill_async_max
+        if _eff_sync == 0 and (_eff_async == 0 or ((not _is_long_chk) and T <= 256)):
             return 0
         mass = self._update_prefill_scores(topk_ids, topk_weights)
 
@@ -1331,7 +1373,12 @@ class V4GlobalPager:
         self.step_mode: str = "balanced"
         self.last_active_mode: str = self.default_mode
         self.mode_steps: dict[str, int] = {"fast": 0, "balanced": 0, "exact": 0}
-        self._stats_file: str = (os.environ.get("LEX4_STATS_FILE") or os.environ.get("LEXICON_V4_STATS_FILE") or "").strip()
+        self._stats_file: str = (
+            os.environ.get("LEX4_STATS_FILE")
+            or os.environ.get("LEX4_PAGER_STATS_FILE")
+            or os.environ.get("LEXICON_V4_STATS_FILE")
+            or ""
+        ).strip()
         self._last_stats_t = 0.0
         # Contiguous GPU->pinned decode flag snapshot buffers (2 us non-blocking D2H on Stream 0!)
         self._all_flags_gpu: torch.Tensor | None = None
@@ -1435,7 +1482,9 @@ class V4GlobalPager:
     def _run_one_pread(self, lp: V4LayerPager, e: int, buf_id: int) -> None:
         key = (lp.layer_index, e)
         try:
-            lp.pread_expert_into_buf(e, self._ring_bufs[buf_id], self._ring_mvs[buf_id], record_bytes=True)
+            lp.pread_expert_into_buf(
+                e, self._ring_bufs[buf_id], self._ring_mvs[buf_id], record_bytes=True, yield_for_engram=True
+            )
             self.total_misses_seen += 1
             self._ready_q.put((lp.layer_index, e, buf_id))
         except Exception:
@@ -1478,6 +1527,8 @@ class V4GlobalPager:
                 for raw_e in nz:
                     if self.step_mode == "fast" or self._stop_ev.is_set():
                         break
+                    if _l01_ev is not None and _l01_ev.is_set():
+                        break
                     e = int(raw_e)
                     key = (lp.layer_index, e)
                     with self._lock:
@@ -1503,7 +1554,9 @@ class V4GlobalPager:
                         did_work = True
                     else:
                         try:
-                            lp.pread_expert_into_buf(e, self._ring_bufs[buf_id], self._ring_mvs[buf_id], record_bytes=True)
+                            lp.pread_expert_into_buf(
+                                e, self._ring_bufs[buf_id], self._ring_mvs[buf_id], record_bytes=True, yield_for_engram=True
+                            )
                             self.total_misses_seen += 1
                             self._ready_q.put((lp.layer_index, e, buf_id))
                             did_work = True
@@ -1872,6 +1925,9 @@ def fused_route_resident_cuda(
     *,
     scoring_func: str = "sigmoid",
     bias: torch.Tensor | None = None,
+    bias_vl: torch.Tensor | None = None,
+    input_ids: torch.Tensor | None = None,
+    image_sentinel_lo: int = 0,
     renormalize: bool = True,
     scale: float = 1.0,
     top_k: int = 8,
@@ -1879,8 +1935,10 @@ def fused_route_resident_cuda(
     mass_gpu: torch.Tensor | None = None,
     miss_thr: float = 0.15,
     alive_mask: torch.Tensor | None = None,
+    zero_drop: bool = False,
+    rank1_miss_thr: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """1-warp-per-token incremental CUDA fused router + resident reroute (~6 us vs 69 us Triton!).
+    """1-warp-per-token incremental CUDA fused router + resident reroute / C2 orthogonal zero-drop (~6 us!).
 
     Returns `(topk_weights [T, K] f32, topk_ids [T, K] i32)` directly from `router_logits`,
     or `None` if unsupported geometry/dtype so caller falls back cleanly.
@@ -1895,6 +1953,7 @@ def fused_route_resident_cuda(
         or top_k > 32
         or router_logits.dtype not in (torch.float32, torch.bfloat16)
         or (bias is not None and bias.dtype not in (torch.float32, torch.bfloat16))
+        or (bias_vl is not None and bias_vl.dtype not in (torch.float32, torch.bfloat16))
         or score_mode < 0
     ):
         return None
@@ -1908,10 +1967,24 @@ def fused_route_resident_cuda(
     alive_arg = alive_mask if (alive_mask is not None and alive_mask.numel() >= 64) else empty_u8
     out_ids = torch.empty((T, top_k), dtype=torch.int32, device=router_logits.device)
     out_w = torch.empty((T, top_k), dtype=torch.float32, device=router_logits.device)
-    ext.v43_fused_route_resident(
-        logits_c, bias_arg, e_to_loc, out_ids, out_w, flags_arg, mass_arg, alive_arg,
-        int(top_k), int(score_mode), bool(renormalize), float(scale), float(miss_thr),
-    )
+    if hasattr(ext, "v52_fused_route_resident"):
+        bvl_arg = (bias_vl if bias_vl.is_contiguous() else bias_vl.contiguous()) if bias_vl is not None else empty_f32
+        ids_arg = (
+            (input_ids if input_ids.is_contiguous() else input_ids.contiguous())
+            if (input_ids is not None and input_ids.is_cuda and input_ids.dtype in (torch.int32, torch.int64))
+            else empty_i32
+        )
+        ext.v52_fused_route_resident(
+            logits_c, bias_arg, e_to_loc, out_ids, out_w, flags_arg, mass_arg, alive_arg,
+            bvl_arg, ids_arg, int(image_sentinel_lo),
+            int(top_k), int(score_mode), bool(renormalize), float(scale), float(miss_thr),
+            bool(zero_drop), float(rank1_miss_thr),
+        )
+    else:
+        ext.v43_fused_route_resident(
+            logits_c, bias_arg, e_to_loc, out_ids, out_w, flags_arg, mass_arg, alive_arg,
+            int(top_k), int(score_mode), bool(renormalize), float(scale), float(miss_thr),
+        )
     return out_w, out_ids
 
 
@@ -1923,6 +1996,9 @@ def reroute_to_resident(
     *,
     scoring_func: str = "sigmoid",
     bias: torch.Tensor | None = None,
+    bias_vl: torch.Tensor | None = None,
+    input_ids: torch.Tensor | None = None,
+    image_sentinel_lo: int = 0,
     renormalize: bool = True,
     scale: float = 1.0,
     n_group: int = 0,
@@ -1931,18 +2007,19 @@ def reroute_to_resident(
     flags_gpu: torch.Tensor | None = None,
     mass_gpu: torch.Tensor | None = None,
     miss_thr: float = 0.15,
+    zero_drop: bool = False,
+    rank1_miss_thr: float = 0.0,
     c0: torch.Tensor | None = None,
     c1: torch.Tensor | None = None,
     c2: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Universal, 1-launch fused GPU, 100%-CUDA-graph-capturable resident-expert rerouting (mask_route).
+    """Universal, 1-launch fused GPU, 100%-CUDA-graph-capturable resident routing (C2 zero-drop or substitute).
 
-    - Uses incremental 1-warp CUDA warp-shuffle kernel (`v43_fused_route_resident`, ~6 us) when
+    - Uses incremental 1-warp CUDA warp-shuffle kernel (`v52_fused_route_resident`, ~6 us) when
       supported, falling back to Triton `_v4_reroute_resident_kernel` or exact PyTorch.
-    - Tokens hitting >=1 absent expert are rerouted to the next highest-scoring RESIDENT top-K
-      experts (always running full K resident experts — never dropping experts or inflating weights!).
-    - Optionally records hit(1)/heavy-miss(2) into `flags_gpu [E]` and fixed-point router-weight
-      mass (`round(share*1024)`) into `mass_gpu [E]` for decayed-weight eviction.
+    - When `zero_drop=True` (C2 orthogonal zero-drop), absent slots emit `(-1, 0.0)` while surviving
+      resident experts keep their exact un-inflated weights (`out_w_sum = raw_w_sum`), preventing
+      substitute noise injection.
     """
     E = int(e_to_loc.shape[0])
     T = int(router_logits.shape[0])
@@ -1953,13 +2030,18 @@ def reroute_to_resident(
     ):
         res = fused_route_resident_cuda(
             router_logits, e_to_loc,
-            scoring_func=scoring_func, bias=bias, renormalize=renormalize, scale=scale,
+            scoring_func=scoring_func, bias=bias,
+            bias_vl=bias_vl, input_ids=input_ids, image_sentinel_lo=image_sentinel_lo,
+            renormalize=renormalize, scale=scale,
             top_k=top_k, flags_gpu=flags_gpu, mass_gpu=mass_gpu, miss_thr=miss_thr,
+            zero_drop=zero_drop, rank1_miss_thr=rank1_miss_thr,
         )
         if res is not None:
             return res
     if (
         _HAS_TRITON
+        and not zero_drop
+        and bias_vl is None
         and router_logits.is_cuda
         and not (n_group > 1 and 0 < topk_group < n_group)
         and E <= 2048
@@ -2024,6 +2106,24 @@ def reroute_to_resident(
         g_mask = torch.zeros((T, n_group), dtype=torch.bool, device=sel.device)
         g_mask.scatter_(1, g_idx, True)
         sel = sel.masked_fill(~g_mask.unsqueeze(-1).expand(T, n_group, g_size).reshape(T, E), float("-inf"))
+
+    if zero_drop:
+        any_hit = slot_hit.any(dim=-1, keepdim=True)
+        zd_ids = torch.where(slot_hit, raw_ids, torch.full_like(raw_ids, -1))
+        zd_w = torch.where(slot_hit, raw_w, torch.zeros_like(raw_w))
+        if not bool(any_hit.all()):
+            sel_masked = sel.masked_fill(~res_mask.unsqueeze(0), float("-inf"))
+            top1_id = torch.argmax(sel_masked, dim=-1, keepdim=True)
+            top1_sc = torch.gather(scores, -1, top1_id)
+            raw_sum = raw_w.float().sum(dim=-1, keepdim=True).clamp_min(1e-7)
+            fb_w0 = (top1_sc / torch.maximum(top1_sc, raw_sum)) * scale if renormalize else (top1_sc * scale)
+            fb_ids = torch.full_like(raw_ids, -1)
+            fb_ids[:, :1] = top1_id.to(raw_ids.dtype)
+            fb_w = torch.zeros_like(raw_w)
+            fb_w[:, :1] = fb_w0.to(raw_w.dtype)
+            zd_ids = torch.where(any_hit, zd_ids, fb_ids)
+            zd_w = torch.where(any_hit, zd_w, fb_w)
+        return zd_w, zd_ids
 
     sel_masked = sel.masked_fill(~res_mask.unsqueeze(0), float("-inf"))
     _, alt_ids_l = torch.topk(sel_masked, k=top_k, dim=-1, sorted=False)

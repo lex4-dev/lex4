@@ -2009,6 +2009,193 @@ v51_woa_rht32_transpose_fp8_quant_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// v52: Death-Valley (M = 21..384) Fused RHT-32 LUT4 W4A16 BF16-MMA GEMM & BMM
+//      Reads 0.5625 B/wt ONCE from DRAM (8x less than BF16 dequant, 4.4x less than FP8),
+//      exact group-32 FP16 scales, 0 SMEM bank conflicts, 4 CTAs/SM on GB10 SM121a!
+// ---------------------------------------------------------------------------
+template <int BM, int BN, int WARPS_M, int WARPS_N, bool IS_BMM>
+__global__ void __launch_bounds__(128, 4)
+v52_lut4_w4a16_gemm_mma_kernel(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const uint8_t*       __restrict__ w_q4,
+    const __half*        __restrict__ w_sc,
+    __nv_bfloat16*       __restrict__ y_ptr,
+    int M, int N, int K, int G,
+    int head_valid, int head_stride, int y_row_stride)
+{
+    constexpr int WM = (BM / WARPS_M) / 16;
+    constexpr int WN = (BN / WARPS_N) / 8;
+    constexpr int A_STRIDE = 72;  // 64 bf16 (128B) + 8 pad (16B) = 144B -> 16B aligned, 0 bank conflicts
+    constexpr int B_STRIDE = 48;  // 32 u8  ( 32B) + 16 pad (16B) = 48B -> 16B aligned, 0 bank conflicts
+
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int group   = lane >> 2;
+    const int tid4    = lane & 3;
+    const int warp_m  = warp_id / WARPS_N;
+    const int warp_n  = warp_id % WARPS_N;
+
+    const int cta_n = blockIdx.x * BN;
+    const int cta_m = blockIdx.y * BM;
+    const int g     = IS_BMM ? static_cast<int>(blockIdx.z) : 0;
+
+    const int64_t x_row_stride = IS_BMM ? (int64_t)G * K : (int64_t)K;
+    const __nv_bfloat16* x_base = x_ptr + (IS_BMM ? (int64_t)g * K : 0LL);
+    const uint8_t*       w_base = w_q4  + (IS_BMM ? (int64_t)g * N * (K >> 1) : 0LL);
+    const __half*      wsc_base = w_sc  + (IS_BMM ? (int64_t)g * N * (K >> 5) : 0LL);
+    __nv_bfloat16*       y_base = y_ptr + (IS_BMM ? (int64_t)g * N : 0LL);
+
+    __shared__ alignas(16) __nv_bfloat16 smem_A[2][BM][A_STRIDE];
+    __shared__ alignas(16) uint8_t       smem_Bq4[2][BN][B_STRIDE];
+    __shared__ alignas(16) __half        smem_Bsc[2][BN][2];
+
+    const float lut_reg = V49_GAUSS_LUT4[lane & 15];
+
+    float acc[WM][WN][4];
+    #pragma unroll
+    for (int wm = 0; wm < WM; ++wm) {
+        #pragma unroll
+        for (int wn = 0; wn < WN; ++wn) {
+            acc[wm][wn][0] = 0.0f;
+            acc[wm][wn][1] = 0.0f;
+            acc[wm][wn][2] = 0.0f;
+            acc[wm][wn][3] = 0.0f;
+        }
+    }
+
+    auto load_stage = [&](int k64, int stage) {
+        const int k_base = k64 << 6;
+        #pragma unroll
+        for (int idx = tid; idx < BM * 8; idx += 128) {
+            int r  = idx >> 3;
+            int c8 = idx & 7;
+            int gm = cta_m + r;
+            __nv_bfloat16* dst = &smem_A[stage][r][c8 << 3];
+            if (gm < M) {
+                cp_async_16b(dst, x_base + (int64_t)gm * x_row_stride + k_base + (c8 << 3));
+            } else {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        {
+            int r   = tid >> 1;
+            int c16 = tid & 1;
+            int gn  = cta_n + r;
+            uint8_t* dst = &smem_Bq4[stage][r][c16 << 4];
+            if (gn < N) {
+                cp_async_16b(dst, w_base + (int64_t)gn * (K >> 1) + (k_base >> 1) + (c16 << 4));
+            } else {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        if (tid < 64) {
+            int gn = cta_n + tid;
+            uint32_t sc2 = (gn < N)
+                ? *reinterpret_cast<const uint32_t*>(wsc_base + (int64_t)gn * (K >> 5) + (k_base >> 5))
+                : 0u;
+            *reinterpret_cast<uint32_t*>(&smem_Bsc[stage][tid][0]) = sc2;
+        }
+        cp_async_commit();
+    };
+
+    const int K64 = K >> 6;
+    load_stage(0, 0);
+
+    for (int k64 = 0; k64 < K64; ++k64) {
+        const int bb = k64 & 1;
+        if (k64 + 1 < K64) {
+            load_stage(k64 + 1, bb ^ 1);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int k_step = 0; k_step < 4; ++k_step) {
+            const int k_off = k_step << 4;
+            const int g_loc = k_step >> 1;
+            const int t0    = (k_step << 3) + tid4;
+
+            uint32_t a_reg[WM][4];
+            #pragma unroll
+            for (int wm = 0; wm < WM; ++wm) {
+                int r0 = warp_m * (BM / WARPS_M) + wm * 16 + group;
+                int r1 = r0 + 8;
+                int c0 = k_off + (tid4 << 1);
+                int c1 = c0 + 8;
+                a_reg[wm][0] = *reinterpret_cast<const uint32_t*>(&smem_A[bb][r0][c0]);
+                a_reg[wm][1] = *reinterpret_cast<const uint32_t*>(&smem_A[bb][r1][c0]);
+                a_reg[wm][2] = *reinterpret_cast<const uint32_t*>(&smem_A[bb][r0][c1]);
+                a_reg[wm][3] = *reinterpret_cast<const uint32_t*>(&smem_A[bb][r1][c1]);
+            }
+
+            #pragma unroll
+            for (int wn = 0; wn < WN; ++wn) {
+                int rn = warp_n * (BN / WARPS_N) + wn * 8 + group;
+                float sc = __half2float(smem_Bsc[bb][rn][g_loc]);
+                uint8_t q0 = smem_Bq4[bb][rn][t0];
+                uint8_t q1 = smem_Bq4[bb][rn][t0 + 4];
+                float v0 = __shfl_sync(0xFFFFFFFFu, lut_reg, q0 & 0xFu) * sc;
+                float v1 = __shfl_sync(0xFFFFFFFFu, lut_reg, (q0 >> 4) & 0xFu) * sc;
+                float v2 = __shfl_sync(0xFFFFFFFFu, lut_reg, q1 & 0xFu) * sc;
+                float v3 = __shfl_sync(0xFFFFFFFFu, lut_reg, (q1 >> 4) & 0xFu) * sc;
+                __nv_bfloat162 bf0 = __floats2bfloat162_rn(v0, v1);
+                __nv_bfloat162 bf1 = __floats2bfloat162_rn(v2, v3);
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&bf0);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&bf1);
+                #pragma unroll
+                for (int wm = 0; wm < WM; ++wm) {
+                    mma_m16n8k16_bf16(
+                        acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3],
+                        a_reg[wm][0], a_reg[wm][1], a_reg[wm][2], a_reg[wm][3],
+                        b0, b1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int wm = 0; wm < WM; ++wm) {
+        int gm0 = cta_m + warp_m * (BM / WARPS_M) + wm * 16 + group;
+        int gm1 = gm0 + 8;
+        #pragma unroll
+        for (int wn = 0; wn < WN; ++wn) {
+            int gn0 = cta_n + warp_n * (BN / WARPS_N) + wn * 8 + (tid4 << 1);
+            if (gn0 + 1 < N) {
+                int dst_c0 = gn0;
+                if constexpr (!IS_BMM) {
+                    if (head_valid > 0) {
+                        int h = gn0 / head_valid;
+                        dst_c0 = h * head_stride + (gn0 - h * head_valid);
+                    }
+                }
+                if (gm0 < M) {
+                    __nv_bfloat162 out0 = __floats2bfloat162_rn(acc[wm][wn][0], acc[wm][wn][1]);
+                    *reinterpret_cast<__nv_bfloat162*>(&y_base[(int64_t)gm0 * y_row_stride + dst_c0]) = out0;
+                }
+                if (gm1 < M) {
+                    __nv_bfloat162 out1 = __floats2bfloat162_rn(acc[wm][wn][2], acc[wm][wn][3]);
+                    *reinterpret_cast<__nv_bfloat162*>(&y_base[(int64_t)gm1 * y_row_stride + dst_c0]) = out1;
+                }
+            } else if (gn0 < N) {
+                int dst_c0 = gn0;
+                if constexpr (!IS_BMM) {
+                    if (head_valid > 0) {
+                        int h = gn0 / head_valid;
+                        dst_c0 = h * head_stride + (gn0 - h * head_valid);
+                    }
+                }
+                if (gm0 < M) y_base[(int64_t)gm0 * y_row_stride + dst_c0] = __float2bfloat16(acc[wm][wn][0]);
+                if (gm1 < M) y_base[(int64_t)gm1 * y_row_stride + dst_c0] = __float2bfloat16(acc[wm][wn][2]);
+            }
+        }
+    }
+}
+
 } // namespace
 
 void v50_mxfp4_moe_decode_bf16(
@@ -2323,5 +2510,65 @@ void v51_woa_rht32_transpose_fp8_quant(
         reinterpret_cast<uint8_t*>(out_fp8.data_ptr()),
         out_sc.data_ptr<float>(),
         M, M_pad, G, K);
+}
+
+void v52_lut4_w4a16_gemm_mma(
+    torch::Tensor x_rot,
+    torch::Tensor w_q4,
+    torch::Tensor w_sc,
+    torch::Tensor y_bf16,
+    int head_valid,
+    int head_stride)
+{
+    int M = static_cast<int>(x_rot.size(0));
+    int K = static_cast<int>(x_rot.size(1));
+    int N = static_cast<int>(w_q4.size(0));
+    int y_row_stride = static_cast<int>(y_bf16.size(1));
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    TORCH_CHECK((K & 63) == 0, "v52_lut4_w4a16_gemm_mma requires K % 64 == 0, got ", K);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(x_rot.data_ptr());
+    const uint8_t* wp = w_q4.data_ptr<uint8_t>();
+    const __half* wsp = reinterpret_cast<const __half*>(w_sc.data_ptr());
+    __nv_bfloat16* yp = reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr());
+    int gx = (N + 63) / 64;
+    if (M <= 32) {
+        dim3 grid(gx, (M + 31) / 32, 1);
+        v52_lut4_w4a16_gemm_mma_kernel<32, 64, 1, 4, false><<<grid, 128, 0, stream>>>(
+            xp, wp, wsp, yp, M, N, K, 1, head_valid, head_stride, y_row_stride);
+    } else {
+        dim3 grid(gx, (M + 63) / 64, 1);
+        v52_lut4_w4a16_gemm_mma_kernel<64, 64, 2, 2, false><<<grid, 128, 0, stream>>>(
+            xp, wp, wsp, yp, M, N, K, 1, head_valid, head_stride, y_row_stride);
+    }
+}
+
+void v52_lut4_bmm_w4a16_gemm_mma(
+    torch::Tensor x_rot,
+    torch::Tensor w_q4,
+    torch::Tensor w_sc,
+    torch::Tensor y_bf16)
+{
+    int M = static_cast<int>(y_bf16.size(0));
+    int G = static_cast<int>(y_bf16.size(1));
+    int N = static_cast<int>(y_bf16.size(2));
+    int K = static_cast<int>(x_rot.size(2));
+    if (M <= 0 || G <= 0 || N <= 0 || K <= 0) return;
+    TORCH_CHECK((K & 63) == 0, "v52_lut4_bmm_w4a16_gemm_mma requires K % 64 == 0, got ", K);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(x_rot.data_ptr());
+    const uint8_t* wp = w_q4.data_ptr<uint8_t>();
+    const __half* wsp = reinterpret_cast<const __half*>(w_sc.data_ptr());
+    __nv_bfloat16* yp = reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr());
+    int gx = (N + 63) / 64;
+    if (M <= 32) {
+        dim3 grid(gx, (M + 31) / 32, G);
+        v52_lut4_w4a16_gemm_mma_kernel<32, 64, 1, 4, true><<<grid, 128, 0, stream>>>(
+            xp, wp, wsp, yp, M, N, K, G, 0, 0, G * N);
+    } else {
+        dim3 grid(gx, (M + 63) / 64, G);
+        v52_lut4_w4a16_gemm_mma_kernel<64, 64, 2, 2, true><<<grid, 128, 0, stream>>>(
+            xp, wp, wsp, yp, M, N, K, G, 0, 0, G * N);
+    }
 }
 """

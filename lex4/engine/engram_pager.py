@@ -43,6 +43,7 @@ _ENGRAM_HOOKED = False
 _ENGRAM_EXT_BOX: list[Any] = [None]
 ENGRAM_L01_ACTIVE = threading.Event()
 _ENGRAM_STORES_BY_LAYER: dict[int, "DiskEngramStore"] = {}
+_ENGRAM_HASH_IDX_BY_LAYER: dict[int, int] = {}
 
 
 def _get_engram_ext():
@@ -231,6 +232,8 @@ class DiskEngramStore:
         block_size: int = 32,
         cache_mb: int = 2048,
         io_qd: int = 8,
+        rid_order4_start: int = 0,
+        ord4_filter: bool = True,
     ):
         self.bin_path = Path(bin_path)
         self.num_embeddings = int(num_embeddings)
@@ -256,6 +259,13 @@ class DiskEngramStore:
         self._fadv_in_flight = False
         self._fadv_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lex4-engram-fadv")
         self.cache = DirectMappedRowCache(int(cache_mb) * 1024 * 1024, row_bytes=self.row_bytes)
+        self.rid_order4_start = int(rid_order4_start) if int(rid_order4_start) > 0 else 0
+        self._empty_probation_t = torch.empty((0,), dtype=torch.uint8, device="cpu")
+        if ord4_filter and self.rid_order4_start > 0 and self.cache.n_sets > 0:
+            # 4 MiB (33.55M-bit) 2-hit probation bitmap: stops one-hit-wonder 4-grams from evicting 2/3-grams!
+            self.probation_t = torch.zeros((4 * 1024 * 1024,), dtype=torch.uint8, device="cpu")
+        else:
+            self.probation_t = self._empty_probation_t
         self.io_qd = max(1, min(32, int(io_qd)))
         self._pool = ThreadPoolExecutor(max_workers=self.io_qd, thread_name_prefix="lex4-engram-io")
         self._lock = threading.Lock()
@@ -327,32 +337,49 @@ class DiskEngramStore:
                 self.bytes_read += int(f.result())
         self._maybe_fadvise_async(m)
 
-    def fetch_packed(self, row_ids_flat: np.ndarray, out_u8: np.ndarray) -> int:
+    def fetch_packed(self, row_ids_flat: np.ndarray, out_u8: np.ndarray, *, is_critical: bool = False) -> int:
         ext = _get_engram_ext()
-        if ext is not None and hasattr(ext, "v50_engram_lookup_and_pread"):
+        if ext is not None and (hasattr(ext, "v52_engram_lookup_and_pread") or hasattr(ext, "v50_engram_lookup_and_pread")):
             rids_c = np.ascontiguousarray(row_ids_flat, dtype=np.int64)
             rids_t = torch.from_numpy(rids_c)
             out_t = torch.from_numpy(out_u8)
             with self._lock:
-                n_miss = int(
-                    ext.v50_engram_lookup_and_pread(
-                        self.fd,
-                        self.num_embeddings,
-                        rids_t,
-                        out_t,
-                        self.cache.tags_t,
-                        self.cache.data_t,
-                        self.cache.victim_t,
-                        self.row_bytes,
-                        self.io_qd,
+                if hasattr(ext, "v52_engram_lookup_and_pread"):
+                    n_miss = int(
+                        ext.v52_engram_lookup_and_pread(
+                            self.fd,
+                            self.num_embeddings,
+                            rids_t,
+                            out_t,
+                            self.cache.tags_t,
+                            self.cache.data_t,
+                            self.cache.victim_t,
+                            self.probation_t,
+                            self.rid_order4_start,
+                            self.row_bytes,
+                            self.io_qd,
+                            bool(is_critical),
+                        )
                     )
-                )
+                else:
+                    n_miss = int(
+                        ext.v50_engram_lookup_and_pread(
+                            self.fd,
+                            self.num_embeddings,
+                            rids_t,
+                            out_t,
+                            self.cache.tags_t,
+                            self.cache.data_t,
+                            self.cache.victim_t,
+                            self.row_bytes,
+                            self.io_qd,
+                        )
+                    )
                 n_valid = int(np.count_nonzero((rids_c >= 0) & (rids_c < self.num_embeddings)))
                 self.cache.misses += n_miss
                 self.cache.hits += max(0, n_valid - n_miss)
                 self.bytes_read += n_miss * self.row_bytes
-                # C++ v50_engram_lookup_and_pread (mma_v29) performs off-path per-row range
-                # posix_fadvise(DONTNEED), eliminating 50 ms whole-file XArray lock spikes!
+                # C++ v50/v52 performs off-path per-row range posix_fadvise(DONTNEED), eliminating 50 ms XArray spikes!
                 if not hasattr(ext, "v51_engram_warm_cache"):
                     self._maybe_fadvise_async(n_miss)
                 return n_miss
@@ -360,30 +387,70 @@ class DiskEngramStore:
         with self._lock:
             return self.cache.lookup_and_fill(safe, out_u8, self._fetch_rows)
 
-    def warm_cache(self, row_ids_flat: np.ndarray) -> int:
-        """Warm 2-way set-associative RAM cache off-path (zero output staging, 0.0000 KL)."""
+    def warm_cache(
+        self,
+        row_ids_flat: np.ndarray,
+        *,
+        io_qd_warm: int = 4,
+        bypass_ord4_probation: bool = False,
+    ) -> int:
+        """Warm 2-way LRU RAM cache off-path with <50 us L01 preemption yield (zero output staging, 0.0000 KL).
+
+        When ``bypass_ord4_probation=True`` (post-DSpark 1-step lookahead), prefetched order-4 rows
+        are inserted directly into RAM cache (still protecting way-0 2/3-grams via ``rid_order4_start``)
+        so step t+1's critical L01 lookup hits ~100% in RAM.
+        """
         ext = _get_engram_ext()
-        if ext is None or not hasattr(ext, "v51_engram_warm_cache"):
+        has_v52 = ext is not None and hasattr(ext, "v52_engram_warm_cache")
+        if ext is None or (not has_v52 and not hasattr(ext, "v51_engram_warm_cache")):
             return 0
         rids_c = np.ascontiguousarray(row_ids_flat, dtype=np.int64)
-        if rids_c.size == 0:
+        n_tot = int(rids_c.size)
+        if n_tot == 0:
             return 0
-        rids_t = torch.from_numpy(rids_c)
-        with self._lock:
-            n_miss = int(
-                ext.v51_engram_warm_cache(
-                    self.fd,
-                    self.num_embeddings,
-                    rids_t,
-                    self.cache.tags_t,
-                    self.cache.data_t,
-                    self.cache.victim_t,
-                    self.row_bytes,
-                    self.io_qd,
-                )
-            )
-            self.bytes_read += n_miss * self.row_bytes
-            return n_miss
+        qd = max(1, min(int(io_qd_warm), self.io_qd))
+        prob_t = self._empty_probation_t if bypass_ord4_probation else self.probation_t
+        total_warmed = 0
+        # Chunk lock acquisitions to <= 32 rows so ENGRAM_L01_ACTIVE preempts immediately with <0.4 ms lock wait!
+        chunk = 32
+        for off in range(0, n_tot, chunk):
+            if ENGRAM_L01_ACTIVE.is_set():
+                break
+            sub_t = torch.from_numpy(rids_c[off : off + chunk])
+            with self._lock:
+                if ENGRAM_L01_ACTIVE.is_set():
+                    break
+                if has_v52:
+                    n_w = int(
+                        ext.v52_engram_warm_cache(
+                            self.fd,
+                            self.num_embeddings,
+                            sub_t,
+                            self.cache.tags_t,
+                            self.cache.data_t,
+                            self.cache.victim_t,
+                            prob_t,
+                            self.rid_order4_start,
+                            self.row_bytes,
+                            qd,
+                        )
+                    )
+                else:
+                    n_w = int(
+                        ext.v51_engram_warm_cache(
+                            self.fd,
+                            self.num_embeddings,
+                            sub_t,
+                            self.cache.tags_t,
+                            self.cache.data_t,
+                            self.cache.victim_t,
+                            self.row_bytes,
+                            qd,
+                        )
+                    )
+                total_warmed += n_w
+                self.bytes_read += n_w * self.row_bytes
+        return total_warmed
 
 
 def _find_engram_disk_dir() -> Path | None:
@@ -516,6 +583,7 @@ def install_engram_disk_hook() -> bool:
     # Single FIFO worker serializes L01 ahead of L14 so L01 (needed after Layer 0, ~1.8 ms)
     # gets 100% of NVMe IOPS without L14 (not needed until Layer 14, ~30 ms) stealing queue depth!
     _bg_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lex4-engram-bg")
+    _warm_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lex4-engram-warm")
 
     def _patched_create_embedding(self, layout, layer_hash_index: int):
         disk_dir = _find_engram_disk_dir()
@@ -526,8 +594,22 @@ def install_engram_disk_hook() -> bool:
         l_rec = manifest.get("layers", {}).get(str(layer_id))
         if not l_rec:
             return _orig_create_emb(self, layout, layer_hash_index)
-        cache_mb = int(env_get("LEX4_ENGRAM_CACHE_MB", "LEXICON_ENGRAM_CACHE_MB", "2048") or "2048")
+        default_cache_mb = int(env_get("LEX4_ENGRAM_CACHE_MB", "LEXICON_ENGRAM_CACHE_MB", "2048") or "2048")
+        layer_env = (
+            env_get(f"LEX4_ENGRAM_L{layer_id:02d}_CACHE_MB", f"LEXICON_ENGRAM_L{layer_id:02d}_CACHE_MB", "")
+            or env_get(f"LEX4_ENGRAM_CACHE_MB_L{layer_id:02d}", f"LEXICON_ENGRAM_CACHE_MB_L{layer_id:02d}", "")
+            or ""
+        ).strip()
+        cache_mb = int(layer_env) if layer_env else default_cache_mb
         io_qd = int(env_get("LEX4_ENGRAM_IO_QD", "LEXICON_ENGRAM_IO_QD", "8") or "8")
+        ord4_filter = (env_get("LEX4_ENGRAM_ORD4_FILTER", "LEXICON_ENGRAM_ORD4_FILTER", "1") or "1") != "0"
+        primes_l = layout.primes[layer_hash_index]
+        # layout.primes[layer_hash_index] partitions [0, num_embeddings) contiguously by N-gram order (2, 3, 4)!
+        rid_order4_start = (
+            sum(int(size) for order in primes_l[:-1] for size in order)
+            if len(primes_l) >= 2
+            else 0
+        )
         store = DiskEngramStore(
             disk_dir / l_rec["file"],
             num_embeddings=int(l_rec["num_embeddings"]),
@@ -535,8 +617,12 @@ def install_engram_disk_hook() -> bool:
             block_size=int(l_rec.get("block_size", 32)),
             cache_mb=cache_mb,
             io_qd=io_qd,
+            rid_order4_start=rid_order4_start,
+            ord4_filter=ord4_filter,
         )
-        head_sizes = tuple(size for order in layout.primes[layer_hash_index] for size in order)
+        _ENGRAM_STORES_BY_LAYER[layer_id] = store
+        _ENGRAM_HASH_IDX_BY_LAYER[layer_id] = int(layer_hash_index)
+        head_sizes = tuple(size for order in primes_l for size in order)
         self._lex4_disk_engram = True
         self._lex4_engram_layer_id = layer_id
         self._lex4_engram_pending = None
@@ -552,7 +638,8 @@ def install_engram_disk_hook() -> bool:
         print(
             f"[lexicon_v4] DiskEngram L{layer_id} armed: {l_rec['file']} "
             f"({store.num_embeddings:,} rows x {store.row_bytes}B = {store.num_embeddings * store.row_bytes / 1e9:.1f} GB on NVMe, "
-            f"{cache_mb} MB RAM hot cache, QD={io_qd}, 100% bit-exact FP8+UE8M0)",
+            f"{cache_mb} MB 2-way LRU cache, ord4_filter={int(ord4_filter and rid_order4_start > 0)}@{rid_order4_start:,}, "
+            f"QD={io_qd}, 100% bit-exact FP8+UE8M0)",
             flush=True,
         )
         return DiskParallelEngramEmbedding(store, head_sizes)
@@ -630,11 +717,11 @@ def install_engram_disk_hook() -> bool:
         if is_l01:
             ENGRAM_L01_ACTIVE.set()
             try:
-                n_miss = store.fetch_packed(flat_i64, pin_np)
+                n_miss = store.fetch_packed(flat_i64, pin_np, is_critical=True)
             finally:
                 ENGRAM_L01_ACTIVE.clear()
         else:
-            n_miss = store.fetch_packed(flat_i64, pin_np)
+            n_miss = store.fetch_packed(flat_i64, pin_np, is_critical=False)
         t2 = time.perf_counter() if record_timing else 0.0
         return n_miss, n_dead, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
 
@@ -758,6 +845,214 @@ def install_engram_disk_hook() -> bool:
             _mcls._lex4_engram_lw_patched = True
     except Exception:
         pass
+
+    _mcls_hooked_la = False
+    if (env_get("LEX4_ENGRAM_LOOKAHEAD", "LEXICON_ENGRAM_LOOKAHEAD", "0") or "0") == "1":
+        try:
+            from vllm.models.deepseek_v41.common.mm_preprocess import image_sentinel_mask as _img_mask_fn
+            from vllm.v1.worker.gpu import model_runner as _mr_mod
+            from vllm.v1.worker.gpu.spec_decode.dspark import speculator as _dsp_mod
+
+            if not getattr(_dsp_mod.DSparkSpeculator, "_lex4_engram_la_patched", False):
+                _la_state: dict[str, Any] = {
+                    "engram_hash": None,
+                    "req_states": None,
+                    "warm_stream": None,
+                    "slot": 0,
+                    "futs": [None, None],
+                    "pin_i32": [None, None],
+                    "pin_np": [None, None],
+                    "evs": [None, None],
+                    "q_offs": None,
+                    "lb_offs": None,
+                    "hits": 0,
+                    "warmed_total": 0,
+                    "failed": False,
+                }
+                _la_tau = float(env_get("LEX4_EARLY_EXIT_TAU", "LEXICON_EARLY_EXIT_TAU", "0") or "0")
+                _la_min_drafts = max(0, int(env_get("LEX4_EARLY_EXIT_MIN_DRAFTS", "LEXICON_EARLY_EXIT_MIN_DRAFTS", "0") or "0"))
+                _la_qd = max(1, min(32, int(env_get("LEX4_ENGRAM_LOOKAHEAD_QD", "LEXICON_ENGRAM_LOOKAHEAD_QD", "16") or "16")))
+
+                def _bg_warm_l01(
+                    d2h_ev: torch.cuda.Event,
+                    store: DiskEngramStore,
+                    pin_np: np.ndarray,
+                ) -> int:
+                    if ENGRAM_L01_ACTIVE.is_set():
+                        return 0
+                    d2h_ev.synchronize()
+                    if ENGRAM_L01_ACTIVE.is_set():
+                        return 0
+                    flat = np.asarray(pin_np, dtype=np.int64).reshape(-1)
+                    return store.warm_cache(flat, io_qd_warm=_la_qd, bypass_ord4_probation=True)
+
+                _orig_mr_prep = _mr_mod.GPUModelRunner.prepare_inputs
+
+                def _la_mr_prep(self_mr, *args, **kwargs):
+                    if _la_state["req_states"] is None:
+                        _la_state["req_states"] = getattr(self_mr, "req_states", None)
+                    return _orig_mr_prep(self_mr, *args, **kwargs)
+
+                _mr_mod.GPUModelRunner.prepare_inputs = _la_mr_prep
+
+                _orig_dsp_load = _dsp_mod.DSparkSpeculator.load_draft_model
+
+                def _la_dsp_load(self_spec, target_model, target_attn_layer_names):
+                    res = _orig_dsp_load(self_spec, target_model, target_attn_layer_names)
+                    for cand in (
+                        getattr(getattr(target_model, "language_model", None), "model", None),
+                        getattr(target_model, "model", None),
+                        target_model,
+                    ):
+                        eh = getattr(cand, "engram_hash", None) if cand is not None else None
+                        if eh is not None:
+                            _la_state["engram_hash"] = eh
+                            break
+                    return res
+
+                _dsp_mod.DSparkSpeculator.load_draft_model = _la_dsp_load
+
+                _orig_dsp_prop = _dsp_mod.DSparkSpeculator.propose
+
+                def _la_dsp_propose(self_spec, input_batch, *args, **kwargs):
+                    res = _orig_dsp_prop(self_spec, input_batch, *args, **kwargs)
+                    if _la_state["failed"]:
+                        return res
+                    if (
+                        kwargs.get("dummy_run", False)
+                        or kwargs.get("is_profile", False)
+                        or kwargs.get("num_speculative_tokens") == 0
+                        or _in_any_cudagraph_capture()
+                    ):
+                        return res
+                    eh = _la_state["engram_hash"]
+                    rs = _la_state["req_states"]
+                    l01_store = _ENGRAM_STORES_BY_LAYER.get(1)
+                    if eh is None or rs is None or l01_store is None or res is None or res.ndim != 2:
+                        return res
+                    num_reqs = int(getattr(input_batch, "num_reqs", 0) or 0)
+                    if num_reqs <= 0 or num_reqs > 8:
+                        return res
+                    n_spec = int(getattr(self_spec, "num_speculative_steps", 0) or 0)
+                    if n_spec <= 0 or int(res.shape[1]) < n_spec:
+                        return res
+                    try:
+                        s = int(_la_state["slot"])
+                        prev_fut = _la_state["futs"][s]
+                        if prev_fut is not None:
+                            if not prev_fut.done():
+                                return res
+                            try:
+                                _la_state["warmed_total"] += int(prev_fut.result() or 0)
+                            except Exception:
+                                pass
+                            _la_state["futs"][s] = None
+                        if not eh.ensure_cache():
+                            return res
+                        dev = res.device
+                        qlen = 1 + n_spec
+                        T = num_reqs * qlen
+                        anchor_idx = self_spec._anchor_idx[:num_reqs]
+                        anchor_ids = self_spec.input_buffers.input_ids[anchor_idx]
+                        anchor_pos = self_spec.input_buffers.positions[anchor_idx]
+                        draft_ids = res[:num_reqs, :n_spec]
+                        next_ids = torch.cat(
+                            [anchor_ids.to(draft_ids.dtype).unsqueeze(1), draft_ids], dim=1
+                        ).reshape(T)
+                        if _la_state["q_offs"] is None or int(_la_state["q_offs"].numel()) < qlen:
+                            _la_state["q_offs"] = torch.arange(qlen, dtype=torch.int64, device=dev)
+                        q_offs = _la_state["q_offs"][:qlen]
+                        next_pos = (
+                            anchor_pos.to(torch.int64).unsqueeze(1) + q_offs.unsqueeze(0)
+                        ).reshape(T).to(anchor_pos.dtype)
+                        qsl = torch.arange(0, T + 1, qlen, dtype=torch.int32, device=dev)
+                        dead_mask = _img_mask_fn(next_ids) | (next_ids < 0)
+                        safe_next_ids = next_ids.clamp_min(0)
+
+                        # Build exact lookback window matching _gather_lookback_kernel:
+                        # col j = all_token_ids[idx, anchor_pos - 1 - j] for j in 0..max_ngram-2
+                        all_toks = rs.all_token_ids.gpu
+                        D = max(1, int(eh.multipliers.shape[1]) - 1)
+                        if _la_state["lb_offs"] is None or int(_la_state["lb_offs"].numel()) < D:
+                            _la_state["lb_offs"] = torch.arange(D, dtype=torch.int64, device=dev)
+                        lb_offs = _la_state["lb_offs"][:D]
+                        idx = input_batch.idx_mapping[:num_reqs].to(torch.int64)
+                        lb_pos = anchor_pos.to(torch.int64).unsqueeze(1) - 1 - lb_offs.unsqueeze(0)
+                        max_c = int(all_toks.shape[1])
+                        lb_valid = (lb_pos >= 0) & (lb_pos < max_c)
+                        lb_ids = torch.where(
+                            lb_valid,
+                            all_toks[idx.unsqueeze(1), lb_pos.clamp(0, max_c - 1)],
+                            -1,
+                        )
+                        lb_dead = _img_mask_fn(lb_ids) | (lb_ids < 0)
+
+                        # Compute [T, num_layers, 24] hashes directly on current stream (~4 us) -> zero buffer races!
+                        h_all = eh(safe_next_ids, next_pos, qsl, dead_mask, lb_ids, lb_dead)
+                        l01_hidx = _ENGRAM_HASH_IDX_BY_LAYER.get(1, 0)
+                        h_l01 = h_all[:, l01_hidx, :]
+                        n_cols = int(h_l01.shape[1])
+
+                        # Skip warming doomed speculative suffix rows that early-exit will mask out on step t+1!
+                        if (
+                            _la_tau > 0.0
+                            and getattr(self_spec, "use_confidence_head", False)
+                            and getattr(self_spec, "draft_token_confidence_probs", None) is not None
+                        ):
+                            conf = self_spec.draft_token_confidence_probs[:num_reqs, :n_spec].clamp(0.0, 1.0)
+                            cum_p = torch.cumprod(conf, dim=-1)
+                            d_alive = cum_p >= _la_tau
+                            if _la_min_drafts > 0:
+                                d_alive[:, : min(_la_min_drafts, n_spec)] = True
+                            alive_2d = torch.cat(
+                                [torch.ones((num_reqs, 1), dtype=torch.bool, device=dev), d_alive],
+                                dim=1,
+                            ).reshape(T, 1)
+                            h_l01 = torch.where(alive_2d, h_l01, -1)
+
+                        if _la_state["warm_stream"] is None:
+                            _la_state["warm_stream"] = torch.cuda.Stream(device=dev)
+                        if _la_state["pin_i32"][s] is None or int(_la_state["pin_i32"][s].shape[0]) < T:
+                            cap = max(T, 64)
+                            p_t = torch.empty((cap, n_cols), dtype=torch.int32, device="cpu", pin_memory=True)
+                            _la_state["pin_i32"][s] = p_t
+                            _la_state["pin_np"][s] = p_t.numpy()
+                            _la_state["evs"][s] = torch.cuda.Event()
+
+                        ws = _la_state["warm_stream"]
+                        cur_s = torch.cuda.current_stream(dev)
+                        ws.wait_stream(cur_s)
+                        h_l01.record_stream(ws)
+                        pin_view = _la_state["pin_i32"][s][:T]
+                        ev = _la_state["evs"][s]
+                        with torch.cuda.stream(ws):
+                            pin_view.copy_(h_l01, non_blocking=True)
+                            ev.record(ws)
+                        _la_state["futs"][s] = _warm_pool.submit(_bg_warm_l01, ev, l01_store, _la_state["pin_np"][s][:T])
+                        _la_state["slot"] = s ^ 1
+                        _la_state["hits"] += 1
+                        if _la_state["hits"] == 1:
+                            print(
+                                f"[lexicon_v4] Engram L01 1-step lookahead armed & first hit: "
+                                f"B={num_reqs} T={T} cols={n_cols} qd={_la_qd} tau={_la_tau}",
+                                flush=True,
+                            )
+                        elif _engram_timing_on and (_la_state["hits"] % 256 == 0):
+                            print(
+                                f"[lex4_engram_lookahead] steps={_la_state['hits']} "
+                                f"avg_warmed={_la_state['warmed_total'] / max(1, _la_state['hits']):.1f} rows/step",
+                                flush=True,
+                            )
+                    except Exception as exc:
+                        _la_state["failed"] = True
+                        print(f"[lexicon_v4] WARNING: Engram L01 lookahead disabled after error: {exc}", flush=True)
+                    return res
+
+                _dsp_mod.DSparkSpeculator.propose = _la_dsp_propose
+                _dsp_mod.DSparkSpeculator._lex4_engram_la_patched = True
+                _mcls_hooked_la = True
+        except Exception as exc:
+            print(f"[lexicon_v4] WARNING: Engram L01 lookahead hook skipped: {exc}", flush=True)
 
     _ENGRAM_HOOKED = True
     return True

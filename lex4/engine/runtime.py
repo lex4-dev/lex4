@@ -136,7 +136,41 @@ class LexiconV4Workspace:
         self.empty_f32 = torch.empty((0,), dtype=torch.float32, device=device)
         self.renorm_only_flags = torch.zeros((num_experts,), dtype=torch.uint8, device=device)
 
+        self._x_rht_bf16: torch.Tensor | None = None
+        self._mid_rht_bf16: torch.Tensor | None = None
+        self._out_f32: torch.Tensor | None = None
         self.ensure_capacity(init_max_tokens)
+
+    @property
+    def x_rht_bf16(self) -> torch.Tensor:
+        t = self._x_rht_bf16
+        if t is None or int(t.shape[0]) < self.max_tokens:
+            if t is not None:
+                self._retired_bufs.append(t)
+            t = torch.empty((self.max_tokens, self.H), dtype=torch.bfloat16, device=self.device)
+            self._x_rht_bf16 = t
+        return t
+
+    @property
+    def mid_rht_bf16(self) -> torch.Tensor:
+        m_cap = self.max_tokens * self.top_k
+        t = self._mid_rht_bf16
+        if t is None or int(t.shape[0]) < m_cap:
+            if t is not None:
+                self._retired_bufs.append(t)
+            t = torch.empty((m_cap, self.I), dtype=torch.bfloat16, device=self.device)
+            self._mid_rht_bf16 = t
+        return t
+
+    @property
+    def out_f32(self) -> torch.Tensor:
+        t = self._out_f32
+        if t is None or int(t.shape[0]) < self.max_tokens:
+            if t is not None:
+                self._retired_bufs.append(t)
+            t = torch.empty((self.max_tokens, self.H), dtype=torch.float32, device=self.device)
+            self._out_f32 = t
+        return t
 
     def ensure_capacity(self, tokens: int) -> None:
         if tokens <= self.max_tokens:
@@ -149,11 +183,14 @@ class LexiconV4Workspace:
                 "fc1_te", "fc1_tm0", "fc1_tml", "fc1_ntasks",
                 "fc2_te", "fc2_tm0", "fc2_tml", "fc2_ntasks",
                 "_fc_buf", "x_fp8", "x_sc", "m_fp8", "m_sc",
-                "x_rht_bf16", "mid_rht_bf16", "out_f32",
+                "_x_rht_bf16", "_mid_rht_bf16", "_out_f32",
             ):
                 old = getattr(self, attr, None)
                 if old is not None:
                     self._retired_bufs.append(old)
+            self._x_rht_bf16 = None
+            self._mid_rht_bf16 = None
+            self._out_f32 = None
         T_cap = max(int(tokens), self.max_tokens * 2, 256)
         M_cap = T_cap * self.top_k
         # Worst-case task count per bucket: E + ceil(M_cap / 16)
@@ -183,9 +220,6 @@ class LexiconV4Workspace:
         self.x_sc = torch.empty((T_cap,), dtype=torch.float32, device=dev)
         self.m_fp8 = torch.empty((M_cap, self.I), dtype=torch.float8_e4m3fn, device=dev)
         self.m_sc = torch.empty((M_cap,), dtype=torch.float32, device=dev)
-        self.x_rht_bf16 = torch.empty((T_cap, self.H), dtype=torch.bfloat16, device=dev)
-        self.mid_rht_bf16 = torch.empty((M_cap, self.I), dtype=torch.bfloat16, device=dev)
-        self.out_f32 = torch.empty((T_cap, self.H), dtype=torch.float32, device=dev)
 
 
 _BOOT_QD = 4

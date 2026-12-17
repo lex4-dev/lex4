@@ -25,7 +25,7 @@ from .symvq_legacy import SYMVQ_LEGACY_SRC
 from .trellis_v2_ops import TRELLIS_V2_OPS_SRC
 from .trellis_v3 import TRELLIS_V3_SRC
 
-KERNEL_ABI_VERSION = "mma_v29"
+KERNEL_ABI_VERSION = "mma_v31"
 
 EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v4_mma_forward",
@@ -94,6 +94,12 @@ EXPORTED_FUNCTIONS: tuple[str, ...] = (
     "v51_woa_rht32_transpose_fp8_quant",
     "v51_lmhead_2stage_lossless",
     "v51_engram_warm_cache",
+    "v52_fused_route_resident",
+    "v52_engram_lookup_and_pread",
+    "v52_engram_warm_cache",
+    "v52_hybrid_embed_gather_bf16",
+    "v52_lut4_w4a16_gemm_mma",
+    "v52_lut4_bmm_w4a16_gemm_mma",
 )
 
 CPP_DECLARATIONS = """
@@ -491,6 +497,63 @@ int64_t v51_engram_warm_cache(
     torch::Tensor victim_u8,
     int row_bytes,
     int n_threads);
+
+void v52_fused_route_resident(
+    torch::Tensor logits, torch::Tensor bias, torch::Tensor resident_mask,
+    torch::Tensor topk_ids, torch::Tensor topk_w,
+    torch::Tensor flags, torch::Tensor mass,
+    torch::Tensor alive_mask,
+    torch::Tensor bias_vl, torch::Tensor input_ids, int image_sentinel_lo,
+    int top_k, int score_mode, bool renormalize, double scale, double miss_thr,
+    bool zero_drop, double rank1_miss_thr);
+
+int64_t v52_engram_lookup_and_pread(
+    int fd,
+    int64_t num_embeddings,
+    torch::Tensor row_ids_i64,
+    torch::Tensor out_u8,
+    torch::Tensor tags_i64,
+    torch::Tensor cache_u8,
+    torch::Tensor victim_u8,
+    torch::Tensor probation_u8,
+    int64_t rid_order4_start,
+    int row_bytes,
+    int n_threads,
+    bool is_critical);
+
+int64_t v52_engram_warm_cache(
+    int fd,
+    int64_t num_embeddings,
+    torch::Tensor row_ids_i64,
+    torch::Tensor tags_i64,
+    torch::Tensor cache_u8,
+    torch::Tensor victim_u8,
+    torch::Tensor probation_u8,
+    int64_t rid_order4_start,
+    int row_bytes,
+    int n_threads);
+
+void v52_hybrid_embed_gather_bf16(
+    torch::Tensor input_ids,
+    torch::Tensor slot_map_i32,
+    torch::Tensor hot_bf16,
+    torch::Tensor cold_i8,
+    torch::Tensor cold_sc_bf16,
+    torch::Tensor out_bf16);
+
+void v52_lut4_w4a16_gemm_mma(
+    torch::Tensor x_rot,
+    torch::Tensor w_q4,
+    torch::Tensor w_sc,
+    torch::Tensor y_bf16,
+    int head_valid,
+    int head_stride);
+
+void v52_lut4_bmm_w4a16_gemm_mma(
+    torch::Tensor x_rot,
+    torch::Tensor w_q4,
+    torch::Tensor w_sc,
+    torch::Tensor y_bf16);
 """
 
 ENGRAM_HOST_CPP_SRC = r"""
@@ -666,9 +729,71 @@ static EngramPreadPool& get_engram_pool() {
     return *inst;
 }
 
+// Critical-path preemption flag: background warm_cache yields in <50 us whenever critical L01 lookup runs!
+static std::atomic<int> g_engram_critical_active{0};
+
+struct CriticalGuard {
+    bool active;
+    explicit CriticalGuard(bool a) : active(a) {
+        if (active) g_engram_critical_active.fetch_add(1, std::memory_order_release);
+    }
+    ~CriticalGuard() {
+        if (active) g_engram_critical_active.fetch_sub(1, std::memory_order_release);
+    }
+};
+
+static inline void engram_insert_row(
+    int64_t rid,
+    const uint8_t* src,
+    int64_t n_sets,
+    int64_t* tags,
+    uint8_t* cache,
+    uint8_t* victim,
+    uint8_t* prob,
+    size_t prob_bits_mask,
+    int64_t rid_order4_start,
+    size_t rb)
+{
+    if (n_sets <= 0) return;
+    const uint64_t h = (static_cast<uint64_t>(rid) * 11400714819323198485ULL) >> 16;
+    const bool is_ord4 = (rid_order4_start > 0 && rid >= rid_order4_start);
+    // 2-hit admission filter on order-4 rows (stops one-hit-wonder 4-grams from evicting hot 2/3-grams!)
+    if (is_ord4 && prob != nullptr && prob_bits_mask > 0) {
+        const size_t bit = static_cast<size_t>((h >> 12) & prob_bits_mask);
+        uint8_t& cell = prob[bit >> 3];
+        const uint8_t m = static_cast<uint8_t>(1u << (bit & 7));
+        if ((cell & m) == 0) {
+            cell |= m;
+            return;
+        }
+    }
+    const int64_t s = static_cast<int64_t>(h % static_cast<uint64_t>(n_sets));
+    const int64_t t_off = s * 2;
+    int way;
+    if (tags[t_off] == -1 || tags[t_off] == rid) {
+        way = 0;
+        victim[s] = 1;
+    } else if (tags[t_off + 1] == -1 || tags[t_off + 1] == rid) {
+        way = 1;
+        victim[s] = 0;
+    } else if (is_ord4 && tags[t_off] >= 0 && tags[t_off] < rid_order4_start && tags[t_off + 1] >= rid_order4_start) {
+        // Protect way 0 when it holds a 2/3-gram and way 1 holds a 4-gram!
+        way = 1;
+        victim[s] = 1;
+    } else if (is_ord4 && tags[t_off + 1] >= 0 && tags[t_off + 1] < rid_order4_start && tags[t_off] >= rid_order4_start) {
+        way = 0;
+        victim[s] = 0;
+    } else {
+        way = static_cast<int>(victim[s]);
+        victim[s] = static_cast<uint8_t>(way ^ 1);
+    }
+    tags[t_off + way] = rid;
+    std::memcpy(cache + static_cast<size_t>(t_off + way) * rb, src, rb);
+}
+
 } // namespace
 
-int64_t v50_engram_lookup_and_pread(
+int64_t v52_engram_lookup_and_pread(
     int fd,
     int64_t num_embeddings,
     torch::Tensor row_ids_i64,
@@ -676,8 +801,11 @@ int64_t v50_engram_lookup_and_pread(
     torch::Tensor tags_i64,
     torch::Tensor cache_u8,
     torch::Tensor victim_u8,
+    torch::Tensor probation_u8,
+    int64_t rid_order4_start,
     int row_bytes,
-    int n_threads)
+    int n_threads,
+    bool is_critical)
 {
     const int64_t N = row_ids_i64.numel();
     if (N <= 0) return 0;
@@ -687,11 +815,15 @@ int64_t v50_engram_lookup_and_pread(
     int64_t* tags = (n_sets > 0) ? tags_i64.data_ptr<int64_t>() : nullptr;
     uint8_t* cache = (n_sets > 0) ? cache_u8.data_ptr<uint8_t>() : nullptr;
     uint8_t* victim = (n_sets > 0) ? victim_u8.data_ptr<uint8_t>() : nullptr;
+    uint8_t* prob = (probation_u8.numel() > 0) ? probation_u8.data_ptr<uint8_t>() : nullptr;
+    const size_t prob_nbits = (prob != nullptr) ? (static_cast<size_t>(probation_u8.numel()) * 8ULL) : 0ULL;
+    const size_t prob_bits_mask = (prob_nbits > 0 && (prob_nbits & (prob_nbits - 1)) == 0) ? (prob_nbits - 1) : 0ULL;
     const size_t rb = static_cast<size_t>(row_bytes);
 
     int64_t n_uniq = 0;
     {
         py::gil_scoped_release nogil;
+        CriticalGuard cg(is_critical);
 
         std::vector<std::pair<int64_t, int64_t>> misses;
         misses.reserve(static_cast<size_t>(std::min<int64_t>(N, 16384)));
@@ -708,10 +840,12 @@ int64_t v50_engram_lookup_and_pread(
                 const int64_t s = static_cast<int64_t>(h % static_cast<uint64_t>(n_sets));
                 const int64_t t_off = s * 2;
                 if (tags[t_off] == rid) {
+                    victim[s] = 1;  // True 2-way LRU update on hit!
                     std::memcpy(out_row, cache + static_cast<size_t>(t_off) * rb, rb);
                     continue;
                 }
                 if (tags[t_off + 1] == rid) {
+                    victim[s] = 0;  // True 2-way LRU update on hit!
                     std::memcpy(out_row, cache + static_cast<size_t>(t_off + 1) * rb, rb);
                     continue;
                 }
@@ -741,7 +875,7 @@ int64_t v50_engram_lookup_and_pread(
         bool ok = get_engram_pool().run_pread(
             fd, rb, uniq_rids.data(), tmp.data(), static_cast<int>(n_uniq), n_threads);
         if (!ok) {
-            throw std::runtime_error("v50_engram_lookup_and_pread: short or failed pread");
+            throw std::runtime_error("v52_engram_lookup_and_pread: short or failed pread");
         }
 
         for (int64_t u = 0; u < n_uniq; ++u) {
@@ -751,30 +885,102 @@ int64_t v50_engram_lookup_and_pread(
             for (size_t k = k0; k < k1; ++k) {
                 std::memcpy(dst + static_cast<size_t>(misses[k].second) * rb, src, rb);
             }
-            if (n_sets > 0) {
-                const int64_t rid = uniq_rids[static_cast<size_t>(u)];
-                const uint64_t h = (static_cast<uint64_t>(rid) * 11400714819323198485ULL) >> 16;
-                const int64_t s = static_cast<int64_t>(h % static_cast<uint64_t>(n_sets));
-                const int64_t t_off = s * 2;
-                int way;
-                if (tags[t_off] == -1) {
-                    way = 0;
-                    victim[s] = 1;
-                } else if (tags[t_off + 1] == -1) {
-                    way = 1;
-                    victim[s] = 0;
-                } else {
-                    way = static_cast<int>(victim[s]);
-                    victim[s] = static_cast<uint8_t>(way ^ 1);
-                }
-                tags[t_off + way] = rid;
-                std::memcpy(cache + static_cast<size_t>(t_off + way) * rb, src, rb);
-            }
+            engram_insert_row(
+                uniq_rids[static_cast<size_t>(u)], src, n_sets, tags, cache, victim,
+                prob, prob_bits_mask, rid_order4_start, rb);
         }
         // Off-path per-row range DONTNEED (0.000 ms critical path, zero 50 ms whole-file stalls!)
         get_fadvise_queue().enqueue(fd, rb, std::move(uniq_rids));
     }
     return n_uniq;
+}
+
+int64_t v50_engram_lookup_and_pread(
+    int fd,
+    int64_t num_embeddings,
+    torch::Tensor row_ids_i64,
+    torch::Tensor out_u8,
+    torch::Tensor tags_i64,
+    torch::Tensor cache_u8,
+    torch::Tensor victim_u8,
+    int row_bytes,
+    int n_threads)
+{
+    auto empty_u8 = torch::empty({0}, torch::TensorOptions().dtype(torch::kUInt8));
+    return v52_engram_lookup_and_pread(
+        fd, num_embeddings, row_ids_i64, out_u8, tags_i64, cache_u8, victim_u8,
+        empty_u8, 0, row_bytes, n_threads, false);
+}
+
+int64_t v52_engram_warm_cache(
+    int fd,
+    int64_t num_embeddings,
+    torch::Tensor row_ids_i64,
+    torch::Tensor tags_i64,
+    torch::Tensor cache_u8,
+    torch::Tensor victim_u8,
+    torch::Tensor probation_u8,
+    int64_t rid_order4_start,
+    int row_bytes,
+    int n_threads)
+{
+    const int64_t N = row_ids_i64.numel();
+    const int64_t n_sets = tags_i64.size(0);
+    if (N <= 0 || n_sets <= 0) return 0;
+    const int64_t* rids = row_ids_i64.data_ptr<int64_t>();
+    int64_t* tags = tags_i64.data_ptr<int64_t>();
+    uint8_t* cache = cache_u8.data_ptr<uint8_t>();
+    uint8_t* victim = victim_u8.data_ptr<uint8_t>();
+    uint8_t* prob = (probation_u8.numel() > 0) ? probation_u8.data_ptr<uint8_t>() : nullptr;
+    const size_t prob_nbits = (prob != nullptr) ? (static_cast<size_t>(probation_u8.numel()) * 8ULL) : 0ULL;
+    const size_t prob_bits_mask = (prob_nbits > 0 && (prob_nbits & (prob_nbits - 1)) == 0) ? (prob_nbits - 1) : 0ULL;
+    const size_t rb = static_cast<size_t>(row_bytes);
+
+    int64_t warmed = 0;
+    {
+        py::gil_scoped_release nogil;
+        if (g_engram_critical_active.load(std::memory_order_acquire) > 0) return 0;
+        std::vector<int64_t> misses;
+        misses.reserve(static_cast<size_t>(std::min<int64_t>(N, 16384)));
+        for (int64_t i = 0; i < N; ++i) {
+            const int64_t rid = rids[i];
+            if (rid < 0 || rid >= num_embeddings) continue;
+            const uint64_t h = (static_cast<uint64_t>(rid) * 11400714819323198485ULL) >> 16;
+            const int64_t s = static_cast<int64_t>(h % static_cast<uint64_t>(n_sets));
+            const int64_t t_off = s * 2;
+            if (tags[t_off] == rid) { victim[s] = 1; continue; }
+            if (tags[t_off + 1] == rid) { victim[s] = 0; continue; }
+            misses.push_back(rid);
+        }
+        if (misses.empty()) return 0;
+        std::sort(misses.begin(), misses.end());
+        misses.erase(std::unique(misses.begin(), misses.end()), misses.end());
+
+        // Yield in <50 us to any critical L01 lookup by warming in 32-row sub-batches!
+        constexpr size_t CHUNK = 32;
+        std::vector<uint8_t> tmp(CHUNK * rb);
+        std::vector<int64_t> done_rids;
+        done_rids.reserve(misses.size());
+        for (size_t off = 0; off < misses.size(); off += CHUNK) {
+            if (g_engram_critical_active.load(std::memory_order_acquire) > 0) break;
+            const size_t cnt = std::min(CHUNK, misses.size() - off);
+            bool ok = get_engram_pool().run_pread(
+                fd, rb, misses.data() + off, tmp.data(), static_cast<int>(cnt), n_threads);
+            if (!ok) break;
+            for (size_t u = 0; u < cnt; ++u) {
+                const int64_t rid = misses[off + u];
+                engram_insert_row(
+                    rid, tmp.data() + u * rb, n_sets, tags, cache, victim,
+                    prob, prob_bits_mask, rid_order4_start, rb);
+                done_rids.push_back(rid);
+            }
+            warmed += static_cast<int64_t>(cnt);
+        }
+        if (!done_rids.empty()) {
+            get_fadvise_queue().enqueue(fd, rb, std::move(done_rids));
+        }
+    }
+    return warmed;
 }
 
 int64_t v51_engram_warm_cache(
@@ -787,60 +993,10 @@ int64_t v51_engram_warm_cache(
     int row_bytes,
     int n_threads)
 {
-    const int64_t N = row_ids_i64.numel();
-    const int64_t n_sets = tags_i64.size(0);
-    if (N <= 0 || n_sets <= 0) return 0;
-    const int64_t* rids = row_ids_i64.data_ptr<int64_t>();
-    int64_t* tags = tags_i64.data_ptr<int64_t>();
-    uint8_t* cache = cache_u8.data_ptr<uint8_t>();
-    uint8_t* victim = victim_u8.data_ptr<uint8_t>();
-    const size_t rb = static_cast<size_t>(row_bytes);
-
-    int64_t n_uniq = 0;
-    {
-        py::gil_scoped_release nogil;
-        std::vector<int64_t> misses;
-        misses.reserve(static_cast<size_t>(std::min<int64_t>(N, 16384)));
-        for (int64_t i = 0; i < N; ++i) {
-            const int64_t rid = rids[i];
-            if (rid < 0 || rid >= num_embeddings) continue;
-            const uint64_t h = (static_cast<uint64_t>(rid) * 11400714819323198485ULL) >> 16;
-            const int64_t s = static_cast<int64_t>(h % static_cast<uint64_t>(n_sets));
-            const int64_t t_off = s * 2;
-            if (tags[t_off] == rid || tags[t_off + 1] == rid) continue;
-            misses.push_back(rid);
-        }
-        if (misses.empty()) return 0;
-        std::sort(misses.begin(), misses.end());
-        misses.erase(std::unique(misses.begin(), misses.end()), misses.end());
-        n_uniq = static_cast<int64_t>(misses.size());
-        std::vector<uint8_t> tmp(static_cast<size_t>(n_uniq) * rb);
-        bool ok = get_engram_pool().run_pread(
-            fd, rb, misses.data(), tmp.data(), static_cast<int>(n_uniq), n_threads);
-        if (!ok) return 0;
-        for (int64_t u = 0; u < n_uniq; ++u) {
-            const int64_t rid = misses[static_cast<size_t>(u)];
-            const uint8_t* src = tmp.data() + static_cast<size_t>(u) * rb;
-            const uint64_t h = (static_cast<uint64_t>(rid) * 11400714819323198485ULL) >> 16;
-            const int64_t s = static_cast<int64_t>(h % static_cast<uint64_t>(n_sets));
-            const int64_t t_off = s * 2;
-            int way;
-            if (tags[t_off] == -1) {
-                way = 0;
-                victim[s] = 1;
-            } else if (tags[t_off + 1] == -1) {
-                way = 1;
-                victim[s] = 0;
-            } else {
-                way = static_cast<int>(victim[s]);
-                victim[s] = static_cast<uint8_t>(way ^ 1);
-            }
-            tags[t_off + way] = rid;
-            std::memcpy(cache + static_cast<size_t>(t_off + way) * rb, src, rb);
-        }
-        get_fadvise_queue().enqueue(fd, rb, std::move(misses));
-    }
-    return n_uniq;
+    auto empty_u8 = torch::empty({0}, torch::TensorOptions().dtype(torch::kUInt8));
+    return v52_engram_warm_cache(
+        fd, num_embeddings, row_ids_i64, tags_i64, cache_u8, victim_u8,
+        empty_u8, 0, row_bytes, n_threads);
 }
 """
 

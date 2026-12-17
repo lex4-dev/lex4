@@ -152,7 +152,7 @@ __device__ __forceinline__ void loop_zspill_tier_v3_v44(
 }
 
 template <bool GATHER_A, bool SCALE_OUT, bool REDUCE_TOK, int SPLIT_K, int MAX_B_STEP = 10>
-__global__ void __launch_bounds__(128, (MAX_B_STEP <= 6) ? 4 : 3)
+__global__ void __launch_bounds__(128, (MAX_B_STEP <= 7) ? 4 : 3)
 v44_trellis_v3_unique_decode_gemm_kernel(
     const __nv_bfloat16* __restrict__ a_ptr,
     TrellisPtrs7 tp,
@@ -229,7 +229,9 @@ v44_trellis_v3_unique_decode_gemm_kernel(
         if (tier == 0)      loop_zspill_tier_v3_v44<4, M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
         else if (tier == 1) loop_zspill_tier_v3_v44<5, M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
         else if (tier == 2) loop_zspill_tier_v3_v44<6, M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
-        else if constexpr (MAX_B_STEP >= 10) {
+        else if constexpr (MAX_B_STEP == 7) {
+            loop_zspill_tier_v3_v44<7, M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
+        } else if constexpr (MAX_B_STEP >= 10) {
             if (tier == 3)      loop_zspill_tier_v3_v44<7,  M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
             else if (tier == 4) loop_zspill_tier_v3_v44<8,  M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
             else if (tier == 5) loop_zspill_tier_v3_v44<9,  M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
@@ -588,14 +590,13 @@ void v44_trellis_v3_unique_decode_gemm(
     const float* swp = scale_out ? sorted_w.data_ptr<float>() : nullptr;
     void* op = out.data_ptr();
     int mask = (gather_a ? 4 : 0) | (scale_out ? 2 : 0) | (reduce_tok ? 1 : 0);
-    bool max_tier_le2 = true;
+    int max_active_tier = 2;
     for (int t = 3; t < 7; ++t) {
         if (t < static_cast<int>(p0_list.size()) && p0_list[t].numel() > 0) {
-            max_tier_le2 = false;
-            break;
+            max_active_tier = t;
         }
     }
-    if (max_tier_le2) {
+    if (max_active_tier <= 2) {
         if (split_k == 1) {
             switch (mask) {
                 case 4: v44_trellis_v3_unique_decode_gemm_kernel<true,  false, false, 1, 6><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
@@ -607,6 +608,22 @@ void v44_trellis_v3_unique_decode_gemm(
             switch (mask) {
                 case 4: v44_trellis_v3_unique_decode_gemm_kernel<true,  false, false, 2, 6><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
                 case 3: v44_trellis_v3_unique_decode_gemm_kernel<false, true,  true,  2, 6><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
+                default: TORCH_CHECK(false, "Unsupported v44 unique decode mask=", mask);
+            }
+        }
+    } else if (max_active_tier == 3) {
+        // MAX_B_STEP=7 fits 4 CTAs/SM on SM121a (23.5 KiB/CTA x 4 = 94 KiB <= 99 KiB)!
+        if (split_k == 1) {
+            switch (mask) {
+                case 4: v44_trellis_v3_unique_decode_gemm_kernel<true,  false, false, 1, 7><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
+                case 3: v44_trellis_v3_unique_decode_gemm_kernel<false, true,  true,  1, 7><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
+                default: TORCH_CHECK(false, "Unsupported v44 unique decode mask=", mask);
+            }
+        } else {
+            TORCH_CHECK(split_k == 2, "split_k must be 1 or 2");
+            switch (mask) {
+                case 4: v44_trellis_v3_unique_decode_gemm_kernel<true,  false, false, 2, 7><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
+                case 3: v44_trellis_v3_unique_decode_gemm_kernel<false, true,  true,  2, 7><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
                 default: TORCH_CHECK(false, "Unsupported v44 unique decode mask=", mask);
             }
         }

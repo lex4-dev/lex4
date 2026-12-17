@@ -942,6 +942,8 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
     n_fp8 = 0
     n_i8 = 0
     n_draft = 0
+    n_fp8_prefill_users = 0
+    n_i8_dequant_users = 0
     old_b = 0
     new_b = 0
     lm_head_ref: nn.Module | None = None
@@ -971,12 +973,14 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
             ob, nb = _convert_module_to_fp8(mod, fp8_method)
             if ob > 0:
                 n_fp8 += 1
+                n_fp8_prefill_users += 1
                 old_b += ob
                 new_b += nb
         elif kind == "fp8_head":
             ob, nb = _convert_module_to_fp8(mod, fp8_head_method)
             if ob > 0:
                 n_fp8 += 1
+                n_fp8_prefill_users += 1
                 old_b += ob
                 new_b += nb
         elif kind == "i8_head":
@@ -990,6 +994,8 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
             )
             if ob > 0:
                 n_i8 += 1
+                if not lmhead_2stage:
+                    n_i8_dequant_users += 1
                 old_b += ob
                 new_b += nb
         else:
@@ -1028,6 +1034,10 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
             )
             if ob > 0:
                 n_i8 += 1
+                if (keep_fp8_prefill and is_core) or (keep_fp8_hc_prefill and is_hc):
+                    n_fp8_prefill_users += 1
+                if not ((keep_bf16_prefill and is_core) or (keep_bf16_hc_prefill and is_hc) or (keep_fp8_prefill and is_core) or (keep_fp8_hc_prefill and is_hc)):
+                    n_i8_dequant_users += 1
                 old_b += ob
                 new_b += nb
 
@@ -1101,25 +1111,22 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
                 )
             if ob > 0:
                 n_draft += 1
+                if getattr(mod, "lex4_w_pf_fp8", None) is not None or getattr(mod, "lex4_w_fp8", None) is not None:
+                    n_fp8_prefill_users += 1
+                if getattr(mod, "lex4_w_i8", None) is not None and getattr(mod, "lex4_w_pf_fp8", None) is None and getattr(mod, "lex4_w_bf16", None) is None:
+                    n_i8_dequant_users += 1
                 old_b += ob
                 new_b += nb
 
-    # Pre-allocate fixed-address FP8/INT8 activation scratch BEFORE CUDA graph capture!
-    # K=12288 covers draft_model.model.fc (K=10240) as well as all target dense/HC projections.
+    # Pre-allocate fixed-address FP8/INT8 activation scratch ONLY if actual modules use them!
+    # Saves +268 MB physical LPDDR5X on DeepSeek-V4.1 where dense linears use mxfp8_gemv / LUT4!
     pf_cap = max(8192, int(env_get("LEX4_PREFILL_CHUNK", "LEXICON_V4_PREFILL_CHUNK", "16384") or "16384"))
-    if first_dev is not None and (
-        enable_fp8_dense or enable_fp8_draft or enable_fp8_lmhead or keep_fp8_prefill or keep_fp8_hc_prefill
-    ):
+    if first_dev is not None and n_fp8_prefill_users > 0:
         _get_fp8_act_bufs(pf_cap, 12288, first_dev)
     if first_dev is not None and (
-        int8_mm_max_m > gemv_max_m
-        or dp4a_min_m > 0
-        or w4a8_lmhead
-        or w4a8_dense
-        or w4a8_hc
-        or w4a8_draft
+        n_i8 > 0
+        or n_draft > 0
         or lmhead_2stage
-        or (enable_lmhead and not enable_fp8_lmhead)
     ):
         _get_i8_act_bufs(max(64, (int8_mm_max_m + 7) & ~7), 12288, first_dev)
     if first_dev is not None and (w4a8_lmhead or w4a8_dense or w4a8_hc or w4a8_draft):
@@ -1130,7 +1137,7 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
             _get_lmhead_v50_bufs(16, lm2_k_rescore, first_dev)
         else:
             _get_lmhead_2stage_bufs(16, int(lm_head_ref.lex4_w_i8.shape[0]), lm2_k_rescore, first_dev)
-    if first_dev is not None and (n_i8 > 0 or n_draft > 0):
+    if first_dev is not None and n_i8_dequant_users > 0:
         _get_dequant_buf(16384 * 2048, first_dev)
 
     _get_ext()

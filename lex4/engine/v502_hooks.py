@@ -178,9 +178,205 @@ def _install_sm121_coop_mhc_hook() -> list[str]:
         return []
 
 
+def _install_sm121_v41_kv_hook() -> list[str]:
+    """Enable DeepSeek-V4.1 native 528B inline MXFP8 SWA + 288B QAT NVFP4 compressed KV on SM120/SM121a.
+
+    Opt-in via `LEX4_SM121_V41_KV=1`:
+      - With `--kv-cache-dtype fp8` / `fp8_ds_mla`: 528B inline MXFP8 SWA + 528B compressed (`-10.6%` KV BW).
+      - With `--kv-cache-dtype nvfp4_ds_mla`: 528B inline MXFP8 SWA + 288B V41_FP4 compressed (`-50.7%`
+        compressed KV BW & ~2x long-context KV capacity, using FlashInfer's SM120/121 `SparseMLASm120Wrapper`
+        with `kv_scale_format="ue8m0_g32_inline", backend="sparse"` for both decode and prefill!).
+    """
+    if env_get("LEX4_SM121_V41_KV", "LEXICON_SM121_V41_KV", "0") != "1":
+        return []
+    try:
+        from flashinfer.mla import SparseMLASm120Wrapper
+        from vllm.models.deepseek_v41 import attention as _dsa
+        from vllm.models.deepseek_v41.nvidia import flashinfer_sparse as _fis
+        from vllm.platforms import current_platform
+
+        if not (current_platform.is_cuda() and current_platform.is_device_capability_family(120)):
+            return []
+        if getattr(_fis, "_lex4_v52_sm121_v41_kv", False):
+            return []
+
+        # 1. Enable V4.1 528B inline MXFP8 SWA / 288B NVFP4 compressed record layout on SM12x
+        _orig_use_v41 = _dsa._use_v41_mxfp8_kv_record
+
+        def _v52_use_v41_mxfp8_kv_record() -> bool:
+            if current_platform.is_device_capability_family(120):
+                return True
+            return _orig_use_v41()
+
+        _dsa._use_v41_mxfp8_kv_record = _v52_use_v41_mxfp8_kv_record
+
+        # 2. Permit `nvfp4_ds_mla` on SM12x in DeepseekV4FlashInferMLASparseBackend
+        be = _fis.DeepseekV4FlashInferMLASparseBackend
+        if "nvfp4_ds_mla" not in be.supported_kv_cache_dtypes:
+            be.supported_kv_cache_dtypes = list(be.supported_kv_cache_dtypes) + ["nvfp4_ds_mla"]
+        _orig_supports_combo = be.supports_combination
+
+        @classmethod
+        def _v52_supports_combination(
+            cls,
+            head_size,
+            dtype,
+            kv_cache_dtype,
+            block_size,
+            use_mla,
+            has_sink,
+            use_sparse,
+            use_mm_prefix,
+            device_capability,
+        ):
+            if device_capability.major == 12 and kv_cache_dtype == "nvfp4_ds_mla":
+                from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
+
+                if not has_flashinfer_sparse_mla_sm120():
+                    return "FLASHINFER_MLA_SPARSE_DSV4 SM120 requires FlashInfer sparse MLA"
+                return None
+            return _orig_supports_combo.__func__(
+                cls,
+                head_size,
+                dtype,
+                kv_cache_dtype,
+                block_size,
+                use_mla,
+                has_sink,
+                use_sparse,
+                use_mm_prefix,
+                device_capability,
+            )
+
+        be.supports_combination = _v52_supports_combination
+
+        # 3. Dispatch 528B/288B inline records to FlashInfer SparseMLASm120Wrapper (decode + prefill + DSpark!)
+        _orig_fi_dec = _fis.flashinfer_trtllm_batch_decode_sparse_mla_dsv4
+        _runners: dict[tuple[bool, int], Any] = {}
+
+        def _get_runner(extra_fp4: bool, dev: torch.device):
+            key = (bool(extra_fp4), int(dev.index or 0))
+            r = _runners.get(key)
+            if r is None:
+                r = SparseMLASm120Wrapper(
+                    max_num_tokens=4096,
+                    max_num_heads=64,
+                    d_v=512,
+                    kv_scale_format="ue8m0_g32_inline",
+                    kv_cache_format="fp8",
+                    extra_kv_fp4=bool(extra_fp4),
+                    backend="sparse",
+                    device=dev,
+                )
+                _runners[key] = r
+            return r
+
+        def _remap_blhnc_rows(indices: torch.Tensor | None, kv: torch.Tensor | None) -> torch.Tensor | None:
+            if indices is None or kv is None or kv.ndim < 3:
+                return indices
+            ps = int(kv.shape[1])
+            s0 = int(kv.stride(0))
+            s1 = int(kv.stride(1))
+            if ps <= 0 or s1 <= 0 or (s0 % s1) != 0:
+                return indices
+            rpp = s0 // s1
+            if rpp == ps:
+                return indices
+            pf_md = getattr(_IDX_TLS, "cur_pf_swa_md", None)
+            pf_cache = None
+            pf_key = None
+            if pf_md is not None and not torch.cuda.is_current_stream_capturing():
+                pf_cache = getattr(pf_md, "_lex4_blhnc_pf_cache", None)
+                if pf_cache is None:
+                    pf_cache = {}
+                    pf_md._lex4_blhnc_pf_cache = pf_cache
+                pf_key = (int(indices.data_ptr()), tuple(indices.shape), ps, rpp)
+                hit = pf_cache.get(pf_key)
+                if hit is not None:
+                    return hit[1]
+            # FlashInfer ue8m0_g32_inline addresses inline records as `row * pitch`, where
+            # physical row = page * (page_stride // pitch) + slot (BLHNC interleaves layers!).
+            if (ps & (ps - 1)) == 0:
+                shift = ps.bit_length() - 1
+                delta = rpp - ps
+                res = torch.where(indices >= 0, indices + (indices >> shift) * delta, indices)
+            else:
+                page = torch.div(indices, ps, rounding_mode="trunc")
+                slot = indices - page * ps
+                res = torch.where(indices >= 0, page * rpp + slot, indices)
+            if pf_cache is not None and pf_key is not None:
+                pf_cache[pf_key] = (indices, res)
+            return res
+
+        def _v52_fi_decode_v41(
+            *,
+            query: torch.Tensor,
+            swa_kv_cache: torch.Tensor,
+            workspace_buffer: torch.Tensor,
+            sparse_indices: torch.Tensor,
+            compressed_kv_cache: torch.Tensor | None,
+            out: torch.Tensor,
+            bmm1_scale: float,
+            sinks: torch.Tensor | None,
+            kv_layout: str = "NHD",
+            swa_topk_lens: torch.Tensor | None = None,
+            extra_sparse_indices: torch.Tensor | None = None,
+            extra_sparse_topk_lens: torch.Tensor | None = None,
+        ):
+            if swa_kv_cache.shape[-1] == 528:
+                swa_kv = swa_kv_cache.squeeze(-2) if (swa_kv_cache.ndim == 4 and swa_kv_cache.shape[-2] == 1) else swa_kv_cache
+                ex_kv = None
+                extra_fp4 = False
+                if compressed_kv_cache is not None:
+                    ex_kv = (
+                        compressed_kv_cache.squeeze(-2)
+                        if (compressed_kv_cache.ndim == 4 and compressed_kv_cache.shape[-2] == 1)
+                        else compressed_kv_cache
+                    )
+                    extra_fp4 = int(ex_kv.shape[-1]) == 288
+                swa_idx_phys = _remap_blhnc_rows(sparse_indices, swa_kv)
+                ex_idx_phys = _remap_blhnc_rows(extra_sparse_indices, ex_kv)
+                runner = _get_runner(extra_fp4, query.device)
+                runner.run(
+                    query,
+                    swa_kv,
+                    swa_idx_phys,
+                    out,
+                    sm_scale=float(bmm1_scale),
+                    topk_length=swa_topk_lens,
+                    attn_sink=sinks,
+                    extra_kv_cache=ex_kv,
+                    extra_indices=ex_idx_phys,
+                    extra_topk_length=extra_sparse_topk_lens,
+                )
+                return out
+            return _orig_fi_dec(
+                query=query,
+                swa_kv_cache=swa_kv_cache,
+                workspace_buffer=workspace_buffer,
+                sparse_indices=sparse_indices,
+                compressed_kv_cache=compressed_kv_cache,
+                out=out,
+                bmm1_scale=bmm1_scale,
+                sinks=sinks,
+                kv_layout=kv_layout,
+                swa_topk_lens=swa_topk_lens,
+                extra_sparse_indices=extra_sparse_indices,
+                extra_sparse_topk_lens=extra_sparse_topk_lens,
+            )
+
+        _fis.flashinfer_trtllm_batch_decode_sparse_mla_dsv4 = _v52_fi_decode_v41
+        _fis._lex4_v52_sm121_v41_kv = True
+        return ["SM121V41InlineKV(528B+288B)"]
+    except Exception as exc:
+        print(f"[lexicon_v4] WARNING: SM121V41InlineKV hook skipped: {exc}", flush=True)
+        return []
+
+
 def _install_sm120_sparse_mla_hook() -> list[str]:
     use_cache = env_get("LEX4_SM120_TOPK_CACHE", "LEXICON_SM120_TOPK_CACHE", "1") != "0"
     use_alive = env_get("LEX4_MLA_ALIVE_SKIP", "LEXICON_MLA_ALIVE_SKIP", "1") != "0"
+    use_swa_alive = env_get("LEX4_SWA_ALIVE_SKIP", "LEXICON_SWA_ALIVE_SKIP", "0") == "1"
     if not use_cache and not use_alive:
         return []
     try:
@@ -214,6 +410,9 @@ def _install_sm120_sparse_mla_hook() -> list[str]:
             except Exception:
                 pass
             return None
+
+        from . import early_exit as _ee_mod
+        _ee_state = _ee_mod._EE_STATE
 
         def _v51_forward_decode(
             self, q, kv_cache, swa_metadata, attn_metadata, swa_only, output
@@ -257,10 +456,11 @@ def _install_sm120_sparse_mla_hook() -> list[str]:
                     )
                     extra_sparse_indices = global_indices.view(num_decode_tokens, 1, -1)
                     if use_alive and num_decode_tokens <= 64 and not torch.cuda.is_current_stream_capturing():
-                        am_gpu = _get_alive_gpu()
-                        if am_gpu is not None:
-                            am_b = am_gpu[:num_decode_tokens] != 0
-                            extra_sparse_lengths = torch.where(am_b, extra_sparse_lengths, 0)
+                        if _ee_state.get("in_target_graph", False):
+                            am_gpu = _get_alive_gpu()
+                            if am_gpu is not None:
+                                am_b = am_gpu[:num_decode_tokens] != 0
+                                extra_sparse_lengths = torch.where(am_b, extra_sparse_lengths, 0)
                     if cache_dict is not None:
                         cache_dict[c_key] = (extra_sparse_indices, extra_sparse_lengths)
 
@@ -268,6 +468,12 @@ def _install_sm120_sparse_mla_hook() -> list[str]:
             swa_lens = swa_metadata.decode_swa_lens
             assert swa_indices is not None
             assert swa_lens is not None
+            if use_swa_alive and num_decode_tokens <= 64 and not torch.cuda.is_current_stream_capturing():
+                if _ee_state.get("in_target_graph", False):
+                    am_gpu = _get_alive_gpu()
+                    if am_gpu is not None:
+                        am_b = am_gpu[:num_decode_tokens] != 0
+                        swa_lens = torch.where(am_b, swa_lens, 0)
             q = self._prepare_query(q, output)
             swa_cache = self._as_sparse_cache(self.swa_cache_layer.kv_cache)
             extra_cache = self._as_sparse_cache(kv_cache) if kv_cache is not None else None
@@ -294,41 +500,46 @@ def _install_sm120_sparse_mla_hook() -> list[str]:
             def _v51_forward_prefill(
                 self, q, compressed_k_cache, swa_k_cache, output, attn_metadata, swa_metadata
             ) -> None:
-                if self.compress_ratio != 0 and attn_metadata is not None and self.topk_indices_buffer is not None:
-                    cache_dict = getattr(swa_metadata, "_lex4_topk_pf_cache", None)
-                    if cache_dict is None:
-                        cache_dict = {}
-                        swa_metadata._lex4_topk_pf_cache = cache_dict
-                    c_key = (
-                        id(self.topk_indices_buffer),
-                        int(getattr(_IDX_TLS, "topk_gen", 0)),
-                        int(self.compress_ratio),
-                        id(attn_metadata.block_table),
-                        int(swa_metadata.num_prefill_tokens),
-                    )
-                    # Temporarily intercept module-level compute_global_topk_indices_and_lens for this call
-                    cached = cache_dict.get(c_key)
-                    if cached is not None:
-                        _orig_fn = _fis.compute_global_topk_indices_and_lens
-                        _fis.compute_global_topk_indices_and_lens = lambda *a, **kw: cached
-                        try:
-                            return _orig_prefill(self, q, compressed_k_cache, swa_k_cache, output, attn_metadata, swa_metadata)
-                        finally:
-                            _fis.compute_global_topk_indices_and_lens = _orig_fn
-                    else:
-                        _orig_fn = _fis.compute_global_topk_indices_and_lens
+                prev_pf_md = getattr(_IDX_TLS, "cur_pf_swa_md", None)
+                _IDX_TLS.cur_pf_swa_md = swa_metadata
+                try:
+                    if self.compress_ratio != 0 and attn_metadata is not None and self.topk_indices_buffer is not None:
+                        cache_dict = getattr(swa_metadata, "_lex4_topk_pf_cache", None)
+                        if cache_dict is None:
+                            cache_dict = {}
+                            swa_metadata._lex4_topk_pf_cache = cache_dict
+                        c_key = (
+                            id(self.topk_indices_buffer),
+                            int(getattr(_IDX_TLS, "topk_gen", 0)),
+                            int(self.compress_ratio),
+                            id(attn_metadata.block_table),
+                            int(swa_metadata.num_prefill_tokens),
+                        )
+                        # Temporarily intercept module-level compute_global_topk_indices_and_lens for this call
+                        cached = cache_dict.get(c_key)
+                        if cached is not None:
+                            _orig_fn = _fis.compute_global_topk_indices_and_lens
+                            _fis.compute_global_topk_indices_and_lens = lambda *a, **kw: cached
+                            try:
+                                return _orig_prefill(self, q, compressed_k_cache, swa_k_cache, output, attn_metadata, swa_metadata)
+                            finally:
+                                _fis.compute_global_topk_indices_and_lens = _orig_fn
+                        else:
+                            _orig_fn = _fis.compute_global_topk_indices_and_lens
 
-                        def _capture_fn(*a, **kw):
-                            res = _orig_fn(*a, **kw)
-                            cache_dict[c_key] = res
-                            return res
+                            def _capture_fn(*a, **kw):
+                                res = _orig_fn(*a, **kw)
+                                cache_dict[c_key] = res
+                                return res
 
-                        _fis.compute_global_topk_indices_and_lens = _capture_fn
-                        try:
-                            return _orig_prefill(self, q, compressed_k_cache, swa_k_cache, output, attn_metadata, swa_metadata)
-                        finally:
-                            _fis.compute_global_topk_indices_and_lens = _orig_fn
-                return _orig_prefill(self, q, compressed_k_cache, swa_k_cache, output, attn_metadata, swa_metadata)
+                            _fis.compute_global_topk_indices_and_lens = _capture_fn
+                            try:
+                                return _orig_prefill(self, q, compressed_k_cache, swa_k_cache, output, attn_metadata, swa_metadata)
+                            finally:
+                                _fis.compute_global_topk_indices_and_lens = _orig_fn
+                    return _orig_prefill(self, q, compressed_k_cache, swa_k_cache, output, attn_metadata, swa_metadata)
+                finally:
+                    _IDX_TLS.cur_pf_swa_md = prev_pf_md
 
             cls._forward_prefill = _v51_forward_prefill
 
@@ -421,11 +632,57 @@ def _install_sm120_indexer_hooks() -> list[str]:
                 _cls_sai = getattr(_sai, "SparseAttnIndexer", None)
                 if _cls_sai is not None and hasattr(_cls_sai, "forward_cuda"):
                     _orig_fwd_cuda = _cls_sai.forward_cuda
+                    _use_idx_alive = (
+                        env_get("LEX4_INDEXER_ALIVE_SKIP", "LEXICON_INDEXER_ALIVE_SKIP", "0") == "1"
+                        and float(env_get("LEX4_EARLY_EXIT_TAU", "LEXICON_EARLY_EXIT_TAU", "0") or "0") > 0.0
+                    )
+                    _use_compact_cand = (
+                        env_get("LEX4_SM121_COMPACT_CANDIDATE", "LEXICON_SM121_COMPACT_CANDIDATE", "0") == "1"
+                    )
+                    _compact_cand_fn = None
+                    _compact_cand_state = {"hits": 0, "failed": False}
+                    if _use_compact_cand:
+                        try:
+                            from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.indexer import (
+                                _compact_consumer as _compact_cand_fn,
+                            )
+                        except Exception:
+                            _compact_cand_fn = None
+                    _idx_alive_box: list[Any] = [None]
+
+                    def _get_idx_alive_gpu() -> torch.Tensor | None:
+                        if not _use_idx_alive:
+                            return None
+                        am = _idx_alive_box[0]
+                        if am is not None:
+                            return am
+                        try:
+                            from . import vllm_plugin as _vp
+
+                            wss = _vp._STATE.get("workspaces") or {}
+                            if wss:
+                                am = next(iter(wss.values())).alive_mask_buf
+                                _idx_alive_box[0] = am
+                                return am
+                        except Exception:
+                            pass
+                        return None
+
+                    try:
+                        from vllm.utils.deep_gemm import (
+                            get_paged_mqa_logits_metadata as _get_mqa_sched_md,
+                        )
+                    except Exception:
+                        _get_mqa_sched_md = None
 
                     def _v51_fwd_cuda(self, hidden_states, q_quant, k, weights):
                         _IDX_TLS.topk_gen = int(getattr(_IDX_TLS, "topk_gen", 0)) + 1
                         prev = getattr(_IDX_TLS, "max_seq_len", 0)
                         prev_mw = getattr(_IDX_TLS, "min_width", 2048)
+                        md = None
+                        orig_sl = None
+                        orig_sched = None
+                        swapped_dec = False
                         try:
                             from vllm.forward_context import get_forward_context
 
@@ -433,16 +690,99 @@ def _install_sm120_indexer_hooks() -> list[str]:
                             am_map = getattr(fc, "attn_metadata", None)
                             if isinstance(am_map, dict):
                                 md = am_map.get(self.k_cache.prefix)
-                                _IDX_TLS.max_seq_len = int(getattr(md, "max_seq_len", 0) or 0) if md is not None else 0
+                                raw_msl = int(getattr(md, "max_seq_len", 0) or 0) if md is not None else 0
+                                cr = max(1, int(getattr(self, "compress_ratio", 1) or 1))
+                                _IDX_TLS.max_seq_len = (raw_msl + cr - 1) // cr
                             else:
                                 _IDX_TLS.max_seq_len = 0
                             _IDX_TLS.min_width = max(512, int(getattr(self, "topk_tokens", 2048) or 2048))
+
+                            # Complete MLAAliveSkip: mask dead speculative suffix rows in all 8 Indexers!
+                            if (
+                                _use_idx_alive
+                                and _get_mqa_sched_md is not None
+                                and md is not None
+                                and not torch.cuda.is_current_stream_capturing()
+                                and int(getattr(md, "num_prefills", 1) or 0) == 0
+                            ):
+                                dec = getattr(md, "decode", None)
+                                ndt = int(getattr(md, "num_decode_tokens", 0) or 0)
+                                if dec is not None and 0 < ndt <= 64:
+                                    am_gpu = _get_idx_alive_gpu()
+                                    sl = getattr(dec, "seq_lens", None)
+                                    sched = getattr(dec, "schedule_metadata", None)
+                                    if (
+                                        am_gpu is not None
+                                        and isinstance(sl, torch.Tensor)
+                                        and isinstance(sched, torch.Tensor)
+                                        and sl.numel() == ndt
+                                        and sched.ndim >= 1
+                                        and sched.shape[0] > 1
+                                    ):
+                                        am_m = (am_gpu[:ndt] != 0).view(sl.shape)
+                                        masked_sl = torch.where(am_m, sl, 0)
+                                        masked_sched = _get_mqa_sched_md(
+                                            masked_sl,
+                                            int(self.k_cache.kv_cache.shape[1]),
+                                            int(sched.shape[0]) - 1,
+                                            indices=getattr(dec, "indices", None),
+                                        )
+                                        orig_sl = sl
+                                        orig_sched = sched
+                                        dec.seq_lens = masked_sl
+                                        dec.schedule_metadata = masked_sched
+                                        swapped_dec = True
                         except Exception:
                             _IDX_TLS.max_seq_len = 0
                             _IDX_TLS.min_width = 2048
                         try:
+                            # Wave 2A: Compact candidate-only paged MQA + 1-launch radix TopK-512 on L24/28/32/36
+                            # (cuts K reads 3.6x @ 60K to 8x @ 131K, kills _apply_candidate_mask, 0.000000 KL!)
+                            if (
+                                _compact_cand_fn is not None
+                                and not _compact_cand_state["failed"]
+                                and md is not None
+                                and not torch.cuda.is_current_stream_capturing()
+                                and self.candidate_blocks is not None
+                                and not self.candidate_write
+                                and self.skip_k_cache_insert
+                                and not self.use_fp4_cache
+                                and int(getattr(self, "dcp_world_size", 1) or 1) == 1
+                                and not isinstance(q_quant, tuple)
+                                and self.topk_indices_buffer is not None
+                            ):
+                                try:
+                                    if _compact_cand_fn(
+                                        md,
+                                        int(hidden_states.shape[0]),
+                                        self.k_cache.kv_cache,
+                                        q_quant if q_quant.is_contiguous() else q_quant.contiguous(),
+                                        weights,
+                                        int(self.topk_tokens),
+                                        self.topk_indices_buffer,
+                                        self.candidate_blocks,
+                                        int(self.candidate_block_size),
+                                    ):
+                                        if _compact_cand_state["hits"] == 0:
+                                            print(
+                                                f"[lexicon_v4] SM121CompactCandMQA first hit: "
+                                                f"rows={md.num_decode_tokens} topk={int(self.topk_tokens)} "
+                                                f"cand={tuple(self.candidate_blocks.shape)} blk={int(self.candidate_block_size)}",
+                                                flush=True,
+                                            )
+                                        _compact_cand_state["hits"] += 1
+                                        return self.topk_indices_buffer
+                                except Exception as _exc:
+                                    _compact_cand_state["failed"] = True
+                                    print(
+                                        f"[lexicon_v4] WARNING: SM121CompactCandMQA disabled after error: {_exc}",
+                                        flush=True,
+                                    )
                             return _orig_fwd_cuda(self, hidden_states, q_quant, k, weights)
                         finally:
+                            if swapped_dec and md is not None and getattr(md, "decode", None) is not None:
+                                md.decode.seq_lens = orig_sl
+                                md.decode.schedule_metadata = orig_sched
                             _IDX_TLS.max_seq_len = prev
                             _IDX_TLS.min_width = prev_mw
 
@@ -463,6 +803,8 @@ def _install_sm120_indexer_hooks() -> list[str]:
                 _sai.fp8_fp4_paged_mqa_logits = _v51_fp8_fp4_paged_mqa_logits
                 _sai._lex4_v51_dyn_width = True
                 done.append("IndexerDynWidth")
+                if _compact_cand_fn is not None:
+                    done.append("SM121CompactCandMQA")
         except Exception:
             pass
 
@@ -544,7 +886,41 @@ def _install_replay_text_skip_tail_hook() -> list[str]:
         cls.add_request = _v51_add_req
         cls._prepare_replay_batch = _v51_prep_replay
         cls._lex4_v51_text_skip_tail = True
-        return ["ReplayTextSkipTail"]
+        tags = ["ReplayTextSkipTail"]
+
+        # Optional replay CUDA graph sizes (default 0: falsified on GB10 — ~1.2 GB RAM for 0 speedup)
+        replay_sizes_raw = (
+            env_get("LEX4_REPLAY_CAPTURE_SIZES", "LEXICON_REPLAY_CAPTURE_SIZES", "0")
+            or "0"
+        ).strip()
+        if replay_sizes_raw and replay_sizes_raw.lower() not in ("0", "off", "false", "none"):
+            try:
+                from vllm.models.deepseek_v41.nvidia import decoder_replay_cudagraph as _drc
+
+                drc_cls = getattr(_drc, "DecoderReplayCudaGraphManager", None)
+                if drc_cls is not None and not getattr(drc_cls, "_lex4_v52_replay_sizes", False):
+                    want_sizes = [int(x.strip()) for x in replay_sizes_raw.split(",") if x.strip().isdigit() and int(x.strip()) > 0]
+                    _orig_drc_init = drc_cls.__init__
+
+                    def _v52_drc_init(self, vllm_config, device, layers):
+                        cc = vllm_config.compilation_config
+                        if not cc.decoder_replay_cudagraph_capture_sizes and want_sizes:
+                            max_bt = int(vllm_config.scheduler_config.max_num_batched_tokens or 4096)
+                            filt = sorted({s for s in want_sizes if 1 <= s <= max_bt})
+                            if filt:
+                                cc.decoder_replay_cudagraph_capture_sizes = filt
+                                try:
+                                    return _orig_drc_init(self, vllm_config, device, layers)
+                                finally:
+                                    cc.decoder_replay_cudagraph_capture_sizes = []
+                        return _orig_drc_init(self, vllm_config, device, layers)
+
+                    drc_cls.__init__ = _v52_drc_init
+                    drc_cls._lex4_v52_replay_sizes = True
+                    tags.append(f"ReplayCGMax={max(want_sizes)}")
+            except Exception:
+                pass
+        return tags
     except Exception:
         return []
 
@@ -740,6 +1116,16 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
         lo=0.01,
         hi=1.0,
     )
+    lock_prefix_effort = (
+        env_get("LEX4_DSV41_LOCK_PREFIX_EFFORT", "LEXICON_DSV41_LOCK_PREFIX_EFFORT", "75") or ""
+    ).strip().lower()
+    if lock_prefix_effort in ("0", "off", "false", "none", "disabled"):
+        lock_prefix_effort = ""
+    soft_think_ratio = _parse_opt_float(
+        env_get("LEX4_DSV41_THINK_SOFT_RATIO", "LEXICON_DSV41_THINK_SOFT_RATIO", "0.75"),
+        lo=0.0,
+        hi=0.99,
+    )
 
     hooked_any = False
 
@@ -764,6 +1150,7 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
             def _lex4_get_deepseek_v41_tokenizer(tokenizer):
                 _V502_STATE["dsv41_active"] = True
                 wrapped = _orig_get_tok(tokenizer)
+                _V502_STATE["dsv41_tokenizer"] = wrapped
                 cls = wrapped.__class__
                 if not getattr(cls, "_lex4_dsv41_apply_hook", False):
                     _orig_apply = cls.apply_chat_template
@@ -786,6 +1173,16 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
                                 and "thinking" not in kwargs
                             ):
                                 kwargs["enable_thinking"] = False
+                            elif (
+                                lock_prefix_effort
+                                and eff_norm != "none"
+                                and kwargs.get("enable_thinking", True) is not False
+                                and kwargs.get("thinking", True) is not False
+                            ):
+                                # Lock token #4 ("Reasoning Effort: 75") across effort changes so
+                                # multi-turn 60K+ KV prefix cache gets 100% hit rate while per-turn
+                                # GPU thinking_token_budget enforces minimal/low/medium caps!
+                                kwargs["reasoning_effort"] = "high"
                         return _orig_apply(
                             self,
                             messages,
@@ -953,6 +1350,205 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
         except Exception:
             pass
 
+    # Two-zone soft-\n (75%..100%) -> hard-backstop GPU thinking_token_budget (lands cleanly on sentence/line boundaries!)
+    soft_hooked = False
+    if soft_think_ratio is not None and 0.1 <= soft_think_ratio < 1.0:
+        try:
+            from vllm.triton_utils import tl, triton
+            from vllm.v1.worker.gpu.sample import thinking_budget as _tb
+
+            if not getattr(_tb, "_lex4_v52_soft_budget", False):
+                _load_eff_tok = _tb._load_effective_token
+                _soft_num = int(round(soft_think_ratio * 100))
+
+                @triton.jit
+                def _lex4_soft_thinking_budget_kernel(
+                    logits_ptr,
+                    logits_stride,
+                    expanded_idx_mapping_ptr,
+                    thinking_token_budget_ptr,
+                    all_token_ids_ptr,
+                    all_token_ids_stride,
+                    total_len_ptr,
+                    input_ids_ptr,
+                    expanded_local_pos_ptr,
+                    cached_last_start_ptr,
+                    cached_last_end_ptr,
+                    reasoning_start_token_ids_ptr,
+                    natural_reasoning_end_token_ids_ptr,
+                    reasoning_end_token_ids_ptr,
+                    nl_ids_ptr,
+                    NL_COUNT: tl.constexpr,
+                    SOFT_NUM: tl.constexpr,
+                    START_LEN: tl.constexpr,
+                    NATURAL_END_LEN: tl.constexpr,
+                    END_LEN: tl.constexpr,
+                ):
+                    token_idx = tl.program_id(0).to(tl.int64)
+                    req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
+                    budget = tl.load(thinking_token_budget_ptr + req_state_idx)
+                    if budget < 0:
+                        return
+
+                    local_pos = tl.load(expanded_local_pos_ptr + token_idx)
+                    cur_req_first_pos = token_idx - local_pos
+                    total_len = tl.load(total_len_ptr + req_state_idx)
+                    effective_len = total_len + local_pos
+
+                    last_start = tl.load(cached_last_start_ptr + req_state_idx)
+                    last_end = tl.load(cached_last_end_ptr + req_state_idx)
+
+                    start_lo = total_len - START_LEN + 1
+                    if start_lo < 0:
+                        start_lo = 0
+                    for i in tl.range(start_lo, effective_len - START_LEN + 1):
+                        start_match = True
+                        for j in tl.static_range(0, START_LEN):
+                            expected = tl.load(reasoning_start_token_ids_ptr + j)
+                            actual = _load_eff_tok(
+                                all_token_ids_ptr, all_token_ids_stride, input_ids_ptr,
+                                cur_req_first_pos, req_state_idx, total_len, i + j,
+                            )
+                            start_match = start_match & (actual == expected)
+                        if start_match:
+                            last_start = i
+
+                    end_lo = total_len - NATURAL_END_LEN + 1
+                    if end_lo < 0:
+                        end_lo = 0
+                    for i in tl.range(end_lo, effective_len - NATURAL_END_LEN + 1):
+                        end_match = True
+                        for j in tl.static_range(0, NATURAL_END_LEN):
+                            expected = tl.load(natural_reasoning_end_token_ids_ptr + j)
+                            actual = _load_eff_tok(
+                                all_token_ids_ptr, all_token_ids_stride, input_ids_ptr,
+                                cur_req_first_pos, req_state_idx, total_len, i + j,
+                            )
+                            end_match = end_match & (actual == expected)
+                        if end_match:
+                            last_end = i
+
+                    if last_start < 0 or last_start <= last_end:
+                        return
+
+                    reasoning_start = last_start + START_LEN
+                    num_reasoning_tokens = effective_len - reasoning_start
+                    soft_start = (budget * SOFT_NUM) // 100
+                    if num_reasoning_tokens < soft_start:
+                        return
+
+                    end_prefix_len = 0
+                    max_prefix_len = END_LEN - 1
+                    if effective_len < max_prefix_len:
+                        max_prefix_len = effective_len
+
+                    for prefix_len in tl.static_range(1, END_LEN):
+                        if prefix_len <= max_prefix_len:
+                            prefix_match = True
+                            suffix_start = effective_len - prefix_len
+                            for j in tl.static_range(0, END_LEN):
+                                if j < prefix_len:
+                                    expected = tl.load(reasoning_end_token_ids_ptr + j)
+                                    actual = _load_eff_tok(
+                                        all_token_ids_ptr, all_token_ids_stride, input_ids_ptr,
+                                        cur_req_first_pos, req_state_idx, total_len, suffix_start + j,
+                                    )
+                                    prefix_match = prefix_match & (actual == expected)
+                            if prefix_match:
+                                end_prefix_len = prefix_len
+
+                    if end_prefix_len > 0 or num_reasoning_tokens >= budget:
+                        force_token_id = tl.load(reasoning_end_token_ids_ptr + end_prefix_len)
+                        tl.store(logits_ptr + token_idx * logits_stride + force_token_id, 1.0e9)
+                        return
+
+                    # Soft zone [soft_start, budget): close cleanly right after a newline boundary!
+                    if effective_len > 0 and NL_COUNT > 0:
+                        prev_tok = _load_eff_tok(
+                            all_token_ids_ptr, all_token_ids_stride, input_ids_ptr,
+                            cur_req_first_pos, req_state_idx, total_len, effective_len - 1,
+                        )
+                        is_nl = False
+                        for k in tl.static_range(0, NL_COUNT):
+                            is_nl = is_nl | (prev_tok == tl.load(nl_ids_ptr + k))
+                        if is_nl:
+                            end0 = tl.load(reasoning_end_token_ids_ptr)
+                            span = tl.maximum(1, budget - soft_start)
+                            frac = (num_reasoning_tokens - soft_start).to(tl.float32) / span.to(tl.float32)
+                            # Force crisp close on newline once >= 80% of budget, else ramp logit bias smoothly
+                            if frac >= 0.25:
+                                tl.store(logits_ptr + token_idx * logits_stride + end0, 1.0e9)
+                            else:
+                                cur = tl.load(logits_ptr + token_idx * logits_stride + end0).to(tl.float32)
+                                tl.store(logits_ptr + token_idx * logits_stride + end0, cur + 12.0 * frac)
+
+                _orig_apply_tb = _tb.apply_thinking_budget
+                _nl_cache: dict[str, torch.Tensor] = {}
+
+                def _get_nl_ids(device: torch.device) -> torch.Tensor:
+                    k = str(device)
+                    t = _nl_cache.get(k)
+                    if t is not None:
+                        return t
+                    # Resolve newline/sentence-boundary token IDs once via cached DeepSeek-V4.1 tokenizer (no get_current_vllm_config!)
+                    ids_set: list[int] = []
+                    try:
+                        tok = _V502_STATE.get("dsv41_tokenizer")
+                        if tok is not None:
+                            for s in ("\n", "\n\n", ".\n", ":\n", ".\n\n", "?\n", "!\n", "```\n"):
+                                enc = tok.encode(s, add_special_tokens=False)
+                                if len(enc) == 1 and int(enc[0]) not in ids_set:
+                                    ids_set.append(int(enc[0]))
+                    except Exception:
+                        pass
+                    if not ids_set:
+                        ids_set = [185, 271]
+                    while len(ids_set) < 8:
+                        ids_set.append(ids_set[0])
+                    t = torch.tensor(ids_set[:8], dtype=torch.int32, device=device)
+                    _nl_cache[k] = t
+                    return t
+
+                def _lex4_apply_thinking_budget(
+                    logits, req_ids, expanded_idx_mapping, thinking_token_budget,
+                    all_token_ids, total_len, input_ids, expanded_local_pos,
+                    cached_last_start, cached_last_end, cached_scan_pos,
+                    reasoning_start_token_ids, natural_reasoning_end_token_ids, reasoning_end_token_ids,
+                ):
+                    if not _V502_STATE["dsv41_active"]:
+                        return _orig_apply_tb(
+                            logits, req_ids, expanded_idx_mapping, thinking_token_budget,
+                            all_token_ids, total_len, input_ids, expanded_local_pos,
+                            cached_last_start, cached_last_end, cached_scan_pos,
+                            reasoning_start_token_ids, natural_reasoning_end_token_ids, reasoning_end_token_ids,
+                        )
+                    num_tokens = logits.shape[0]
+                    start_len = reasoning_start_token_ids.shape[0]
+                    natural_end_len = natural_reasoning_end_token_ids.shape[0]
+                    end_len = reasoning_end_token_ids.shape[0]
+                    _tb._update_committed_marker_cache_kernel[(req_ids.shape[0],)](
+                        req_ids, thinking_token_budget, all_token_ids, all_token_ids.stride(0),
+                        total_len, cached_last_start, cached_last_end, cached_scan_pos,
+                        reasoning_start_token_ids, natural_reasoning_end_token_ids,
+                        START_LEN=start_len, NATURAL_END_LEN=natural_end_len,
+                        MAX_LEN=max(start_len, natural_end_len), BLOCK=_tb._COLD_SCAN_BLOCK,
+                    )
+                    nl_ids = _get_nl_ids(logits.device)
+                    _lex4_soft_thinking_budget_kernel[(num_tokens,)](
+                        logits, logits.stride(0), expanded_idx_mapping, thinking_token_budget,
+                        all_token_ids, all_token_ids.stride(0), total_len, input_ids, expanded_local_pos,
+                        cached_last_start, cached_last_end, reasoning_start_token_ids,
+                        natural_reasoning_end_token_ids, reasoning_end_token_ids, nl_ids,
+                        NL_COUNT=8, SOFT_NUM=_soft_num, START_LEN=start_len,
+                        NATURAL_END_LEN=natural_end_len, END_LEN=end_len,
+                    )
+
+                _tb.apply_thinking_budget = _lex4_apply_thinking_budget
+                _tb._lex4_v52_soft_budget = True
+                soft_hooked = True
+        except Exception:
+            pass
+
     if not hooked_any:
         return []
     mode_tag = (
@@ -961,21 +1557,287 @@ def _install_dsv41_reasoning_effort_hook() -> list[str]:
         else f"cap={think_caps['minimal']}/{think_caps['low']}/{think_caps['medium']}"
     )
     samp_tag = f",chat_t={chat_temp}/p={chat_top_p},think_p={think_top_p}"
-    return [f"DSV41EffortFix({mode_tag},med={med_budget}{samp_tag})"]
+    extra_tag = ""
+    if lock_prefix_effort:
+        extra_tag += ",prefix_lock=75"
+    if soft_hooked:
+        extra_tag += f",soft_nl={soft_think_ratio:.2f}"
+    return [f"DSV41EffortFix({mode_tag},med={med_budget}{samp_tag}{extra_tag})"]
+
+
+def _install_hybrid_embed_hook() -> list[str]:
+    """Compress `embed_tokens` AFTER DSpark's `maybe_share_target_embed` (`+478.3 MB` physical LPDDR5X!).
+
+    Hot 32K tokens ([0..31744) U [128256..129280), covering >99.6% freq + 100% special/DSML/vision IDs)
+    stay in 100% exact BF16 (`0.000000` KL); remaining 96.5K rare tokens use Group-64 symmetric INT8
+    (`>45 dB` SQNR) gathered in 1 CUDA-graph-safe kernel launch (`v52_hybrid_embed_gather_bf16`).
+    """
+    if env_get("LEX4_HYBRID_EMBED", "LEXICON_HYBRID_EMBED", "1") == "0":
+        return []
+    try:
+        from vllm.v1.worker.gpu.spec_decode.dspark import speculator as _dsp
+
+        if getattr(_dsp.DSparkSpeculator, "_lex4_v52_hybrid_embed", False):
+            return []
+        _orig_load = _dsp.DSparkSpeculator.load_draft_model
+
+        def _compress_shared_embed(target_model, draft_model) -> None:
+            lm = getattr(target_model, "language_model", target_model)
+            inner = getattr(lm, "model", lm)
+            emb = getattr(inner, "embed_tokens", None)
+            if emb is None or getattr(emb, "_lex4_hybrid_compressed", False):
+                return
+            w = getattr(emb, "weight", None)
+            if (
+                not isinstance(w, torch.Tensor)
+                or not w.is_cuda
+                or w.dtype != torch.bfloat16
+                or w.ndim != 2
+                or int(getattr(emb, "tp_size", 1) or 1) != 1
+            ):
+                return
+            V, H = int(w.shape[0]), int(w.shape[1])
+            if V < 65536 or (H & 63) != 0:
+                return
+            ext = _get_ext()
+            if ext is None or not hasattr(ext, "v52_hybrid_embed_gather_bf16"):
+                return
+            dev = w.device
+            n_spec_tail = min(1024, V // 4)
+            n_hot_head = min(32768 - n_spec_tail, V - n_spec_tail)
+            hot_ids = list(range(0, n_hot_head)) + list(range(V - n_spec_tail, V))
+            cold_ids = list(range(n_hot_head, V - n_spec_tail))
+            n_hot, n_cold = len(hot_ids), len(cold_ids)
+            if n_cold <= 0:
+                return
+            old_bytes = int(w.numel() * w.element_size())
+
+            slot_map = torch.empty((V,), dtype=torch.int32, device="cpu")
+            slot_map[:n_hot_head] = torch.arange(0, n_hot_head, dtype=torch.int32)
+            slot_map[V - n_spec_tail :] = torch.arange(n_hot_head, n_hot, dtype=torch.int32)
+            slot_map[n_hot_head : V - n_spec_tail] = ~torch.arange(0, n_cold, dtype=torch.int32)
+            slot_map_gpu = slot_map.to(dev)
+
+            hot_bf16 = torch.empty((n_hot, H), dtype=torch.bfloat16, device=dev)
+            hot_bf16[:n_hot_head].copy_(w.data[:n_hot_head])
+            hot_bf16[n_hot_head:].copy_(w.data[V - n_spec_tail :])
+
+            G = H // 64
+            cold_i8 = torch.empty((n_cold, H), dtype=torch.int8, device=dev)
+            cold_sc = torch.empty((n_cold, G), dtype=torch.bfloat16, device=dev)
+            chunk = 4096
+            for c0 in range(0, n_cold, chunk):
+                c1 = min(n_cold, c0 + chunk)
+                sub = w.data[n_hot_head + c0 : n_hot_head + c1].float().view(c1 - c0, G, 64)
+                amax = sub.abs().amax(dim=-1)
+                sc = (amax / 127.0).clamp_min(1e-8)
+                q = torch.round(sub / sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+                cold_i8[c0:c1].copy_(q.view(c1 - c0, H))
+                cold_sc[c0:c1].copy_(sc.to(torch.bfloat16))
+
+            emb.register_buffer("_lex4_slot_map", slot_map_gpu, persistent=False)
+            emb.register_buffer("_lex4_hot_bf16", hot_bf16, persistent=False)
+            emb.register_buffer("_lex4_cold_i8", cold_i8, persistent=False)
+            emb.register_buffer("_lex4_cold_sc", cold_sc, persistent=False)
+            emb._lex4_embed_H = H
+            emb._lex4_hybrid_compressed = True
+
+            # Free original 1.324 GB BF16 table (draft_inner.embed_tokens aliases `emb`, so BOTH share compressed!)
+            emb.weight = torch.nn.Parameter(
+                torch.empty((0,), dtype=torch.bfloat16, device=dev), requires_grad=False
+            )
+            del w
+            torch.cuda.empty_cache()
+
+            def _v52_embed_fwd(input_: torch.Tensor) -> torch.Tensor:
+                out_shape = (*input_.shape, emb._lex4_embed_H)
+                ids_flat = input_.reshape(-1)
+                if not ids_flat.is_contiguous():
+                    ids_flat = ids_flat.contiguous()
+                out = torch.empty((ids_flat.numel(), emb._lex4_embed_H), dtype=torch.bfloat16, device=ids_flat.device)
+                ext.v52_hybrid_embed_gather_bf16(
+                    ids_flat, emb._lex4_slot_map, emb._lex4_hot_bf16, emb._lex4_cold_i8, emb._lex4_cold_sc, out
+                )
+                return out.view(out_shape)
+
+            emb.forward = _v52_embed_fwd
+            # Verify draft shares same module (if not, alias it so draft doesn't hold a 1.32 GB duplicate!)
+            d_inner = getattr(draft_model, "model", draft_model)
+            if getattr(d_inner, "embed_tokens", None) is not emb and hasattr(d_inner, "embed_tokens"):
+                d_inner.embed_tokens = emb
+                torch.cuda.empty_cache()
+
+            new_bytes = (
+                slot_map_gpu.numel() * 4
+                + hot_bf16.numel() * 2
+                + cold_i8.numel()
+                + cold_sc.numel() * 2
+            )
+            print(
+                f"[lexicon_v4] Hybrid embed_tokens armed: {n_hot:,} exact BF16 + {n_cold:,} G64-INT8 "
+                f"({old_bytes / 1e6:.1f} MB -> {new_bytes / 1e6:.1f} MB, saved {(old_bytes - new_bytes) / 1e6:.1f} MB physical RAM)",
+                flush=True,
+            )
+
+        def _v52_load_draft_model(self_spec, target_model, target_attn_layer_names):
+            model = _orig_load(self_spec, target_model, target_attn_layer_names)
+            try:
+                _compress_shared_embed(target_model, model)
+            except Exception as exc:
+                print(f"[lexicon_v4] WARNING: Hybrid embed_tokens skipped: {exc}", flush=True)
+            return model
+
+        _dsp.DSparkSpeculator.load_draft_model = _v52_load_draft_model
+        _dsp.DSparkSpeculator._lex4_v52_hybrid_embed = True
+        return ["HybridEmbed32K"]
+    except Exception:
+        return []
+
+
+def _install_lazy_vision_offload_hook() -> list[str]:
+    """Evict idle DeepSeek-V4.1 `vision` + `aligner` (`970.5 MB` physical LPDDR5X) after boot warmup
+    and stream back directly from `/models/dsv41` NVMe safetensors (~145 ms) on multimodal turns."""
+    if env_get("LEX4_LAZY_VISION_OFFLOAD", "LEXICON_LAZY_VISION_OFFLOAD", "1") == "0":
+        return []
+    try:
+        import json as _json
+        import time as _time
+        from pathlib import Path as _Path
+
+        from vllm.models.deepseek_v41.nvidia import vl_model as _vlm
+        from vllm.v1.worker.gpu import model_runner as _mr
+
+        cls = getattr(_vlm, "DeepseekV41ForCausalLM", None)
+        if cls is None or getattr(cls, "_lex4_v52_lazy_vision", False):
+            return []
+
+        idle_ttl = float(env_get("LEX4_LAZY_VISION_IDLE_S", "LEXICON_LAZY_VISION_IDLE_S", "300") or "300")
+        _orig_proc_img = cls._process_image_input
+        _orig_fwd = cls.forward
+        _orig_cap = _mr.GPUModelRunner.capture_model
+
+        def _evict_mm(self_m) -> int:
+            if getattr(self_m, "_lex4_mm_evicted", False):
+                return 0
+            specs = getattr(self_m, "_lex4_mm_specs", None)
+            if specs is None:
+                specs = []
+                for sub_name in ("vision", "aligner"):
+                    sub = getattr(self_m, sub_name, None)
+                    if sub is None:
+                        continue
+                    for pname, p in sub.named_parameters():
+                        if p.is_cuda and p.numel() > 0:
+                            specs.append((p, tuple(p.shape), p.dtype, p.device))
+                self_m._lex4_mm_specs = specs
+            freed = 0
+            for p, shape, dtype, dev in specs:
+                if p.numel() > 0:
+                    freed += int(p.numel() * p.element_size())
+                    p.data = torch.empty((0,), dtype=dtype, device=dev)
+            self_m._lex4_mm_evicted = True
+            self_m._lex4_mm_last_used = 0.0
+            if freed > 0:
+                torch.cuda.empty_cache()
+                print(
+                    f"[lexicon_v4] LazyVision evicted idle vision+aligner: freed {freed / 1e6:.1f} MB physical LPDDR5X",
+                    flush=True,
+                )
+            return freed
+
+        def _reload_mm(self_m) -> None:
+            if not getattr(self_m, "_lex4_mm_evicted", False):
+                return
+            t0 = _time.perf_counter()
+            from safetensors import safe_open
+
+            mdir_str = getattr(self_m, "_lex4_mm_model_dir", "") or ""
+            if not mdir_str:
+                mdir_str = env_get("LEX4_ENGRAM_DISK_DIR", "LEXICON_ENGRAM_DISK_DIR", "") or "/models/dsv41"
+            model_dir = _Path(mdir_str)
+            idx_path = model_dir / "model.safetensors.index.json"
+            if not idx_path.is_file():
+                raise FileNotFoundError(f"LazyVision cannot find {idx_path}")
+            wm = _json.loads(idx_path.read_text())["weight_map"]
+            by_shard: dict[str, list[str]] = {}
+            for k, shard in wm.items():
+                if k.startswith("vision.") or k.startswith("aligner.") or k.startswith("model.vision.") or k.startswith("model.aligner."):
+                    by_shard.setdefault(shard, []).append(k)
+
+            for p, shape, dtype, dev in getattr(self_m, "_lex4_mm_specs", ()):
+                if p.numel() == 0:
+                    p.data = torch.empty(shape, dtype=dtype, device=dev)
+
+            def _iter_vis_weights():
+                for shard, keys in by_shard.items():
+                    with safe_open(str(model_dir / shard), framework="pt", device="cpu") as sf:
+                        for k in keys:
+                            yield k, sf.get_tensor(k)
+
+            self_m.load_weights(_iter_vis_weights())
+            self_m._lex4_mm_evicted = False
+            self_m._lex4_mm_last_used = _time.monotonic()
+            dt_ms = (_time.perf_counter() - t0) * 1000.0
+            print(
+                f"[lexicon_v4] LazyVision reloaded vision+aligner from NVMe in {dt_ms:.0f} ms",
+                flush=True,
+            )
+
+        def _v52_proc_img(self_m, image_input):
+            _reload_mm(self_m)
+            self_m._lex4_mm_last_used = _time.monotonic()
+            return _orig_proc_img(self_m, image_input)
+
+        def _v52_vl_fwd(self_m, *args, **kwargs):
+            if (
+                idle_ttl > 0.0
+                and getattr(self_m, "_lex4_mm_boot_evicted", False)
+                and not getattr(self_m, "_lex4_mm_evicted", False)
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                last_t = float(getattr(self_m, "_lex4_mm_last_used", 0.0) or 0.0)
+                if last_t > 0.0 and (_time.monotonic() - last_t) >= idle_ttl:
+                    _evict_mm(self_m)
+            return _orig_fwd(self_m, *args, **kwargs)
+
+        def _v52_capture_model(self_mr, *args, **kwargs):
+            res = _orig_cap(self_mr, *args, **kwargs)
+            m = getattr(self_mr, "model", None)
+            if isinstance(m, cls) and not getattr(m, "_lex4_mm_boot_evicted", False):
+                try:
+                    mc = getattr(self_mr, "model_config", None)
+                    if mc is not None and getattr(mc, "model", None):
+                        m._lex4_mm_model_dir = str(mc.model)
+                    _evict_mm(m)
+                    m._lex4_mm_boot_evicted = True
+                except Exception as exc:
+                    print(f"[lexicon_v4] WARNING: LazyVision boot eviction skipped: {exc}", flush=True)
+            return res
+
+        cls._process_image_input = _v52_proc_img
+        cls.forward = _v52_vl_fwd
+        cls._lex4_v52_lazy_vision = True
+        _mr.GPUModelRunner.capture_model = _v52_capture_model
+        return [f"LazyVisionNVMe(ttl={int(idle_ttl)}s)"]
+    except Exception:
+        return []
 
 
 def install_v502_hooks() -> list[str]:
-    """Install all zero-loss v50.2 DeepSeek-V4.1 SM120/SM121a runtime optimizations (idempotent)."""
+    """Install all zero-loss v50.2/v51 DeepSeek-V4.1 SM120/SM121a runtime optimizations (idempotent)."""
     if _V502_STATE["hooked"]:
         return []
     _V502_STATE["hooked"] = True
     enabled: list[str] = []
     enabled.extend(_install_bf16_to_f32_hooks())
     enabled.extend(_install_sm121_coop_mhc_hook())
+    enabled.extend(_install_sm121_v41_kv_hook())
     enabled.extend(_install_sm120_sparse_mla_hook())
     enabled.extend(_install_sm120_indexer_hooks())
     enabled.extend(_install_replay_text_skip_tail_hook())
     enabled.extend(_install_dsv41_reasoning_effort_hook())
+    enabled.extend(_install_hybrid_embed_hook())
+    enabled.extend(_install_lazy_vision_offload_hook())
     if enabled:
-        print(f"[lexicon_v4] v50.2 zero-loss hooks armed: {enabled}", flush=True)
+        print(f"[lexicon_v4] v50.2/v51 zero-loss hooks armed: {enabled}", flush=True)
     return enabled

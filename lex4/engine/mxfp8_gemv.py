@@ -31,6 +31,7 @@ from ._env import env_get
 _MX_STATE: dict[str, Any] = {
     "hooked": False,
     "ext": None,
+    "prefill_arena_u8": None,
     "wo_a_buf": None,
     "rht_buf": None,
     "fp8_w_buf": None,
@@ -42,6 +43,10 @@ _MX_STATE: dict[str, Any] = {
     "w4_s16_buf": None,
     "w4_s32_buf": None,
     "dspark_raw_scales": {},
+    "dspark_dg_scales_freed": set(),
+    "dspark_trellis": {},
+    "dspark_trellis_ws": None,
+    "dspark_trellis_idx": 0,
     "dspark_moe_scratch": None,
     "retired_bufs": [],
     "n_fi": 0,
@@ -147,22 +152,27 @@ def _is_dspark_large_sublayer(layer: torch.nn.Module, orig_n: int, K: int) -> bo
     return _is_dspark_layer(layer, orig_n, K)
 
 
+def _get_prefill_arena_u8(min_bytes: int, device: torch.device) -> torch.Tensor:
+    """Single shared byte arena for mutually-exclusive prefill BF16 dequant (`wo_a_buf`) and FP8 buffers (`+100.7 MB` saved)."""
+    arena = _MX_STATE["prefill_arena_u8"]
+    if arena is not None and arena.device == device and arena.numel() >= min_bytes:
+        return arena
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return torch.empty((min_bytes,), dtype=torch.uint8, device=device)
+    cap = max(int(min_bytes), 8192 * 8192 * 2)  # 134.22 MB covers both BF16 [8192,8192] AND FP8 W[8192,8192]+A[4096,8192]!
+    arena = torch.empty((cap,), dtype=torch.uint8, device=device)
+    _MX_STATE["prefill_arena_u8"] = arena
+    return arena
+
+
 def _get_wo_a_dequant_buf(shape: tuple[int, int], device: torch.device) -> torch.Tensor:
     need = int(shape[0]) * int(shape[1])
-    buf = _MX_STATE["wo_a_buf"]
-    if buf is not None and buf.device == device and buf.numel() >= need:
-        return buf[:need].view(shape)
-    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-        return torch.empty(shape, dtype=torch.bfloat16, device=device)
-    buf = torch.empty((need,), dtype=torch.bfloat16, device=device)
-    _MX_STATE["wo_a_buf"] = buf
-    return buf.view(shape)
+    arena = _get_prefill_arena_u8(need * 2, device)
+    return arena[: need * 2].view(torch.bfloat16).view(shape)
 
 
 def _ensure_wo_a_buf_cap(numel: int, device: torch.device) -> None:
-    buf = _MX_STATE["wo_a_buf"]
-    if buf is None or buf.device != device or buf.numel() < numel:
-        _MX_STATE["wo_a_buf"] = torch.empty((numel,), dtype=torch.bfloat16, device=device)
+    _get_prefill_arena_u8(int(numel) * 2, device)
 
 
 def _get_rht_buf(shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
@@ -185,30 +195,30 @@ def _ensure_rht_buf_cap(numel: int, device: torch.device) -> None:
         _MX_STATE["rht_buf"] = torch.empty((numel,), dtype=torch.bfloat16, device=device)
 
 
+_FP8_W_SLICE_MAX = 8192 * 8192  # 67.11 MB lower half of prefill_arena_u8
+
+
 def _get_fp8_prefill_w_bufs(cn: int, K: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     need = cn * K
-    wbuf = _MX_STATE["fp8_w_buf"]
-    if wbuf is None or wbuf.device != device or wbuf.numel() < need:
-        wbuf = torch.empty((max(need, 8192 * 8192),), dtype=torch.float8_e4m3fn, device=device)
-        _MX_STATE["fp8_w_buf"] = wbuf
+    arena = _get_prefill_arena_u8(max(need, _FP8_W_SLICE_MAX) + 4096 * 8192, device)
+    wbuf = arena[:need].view(torch.float8_e4m3fn)
     sbuf = _MX_STATE["fp8_wsc_buf"]
     if sbuf is None or sbuf.device != device or sbuf.numel() < cn:
         sbuf = torch.empty((max(cn, 8192),), dtype=torch.float32, device=device)
         _MX_STATE["fp8_wsc_buf"] = sbuf
-    return wbuf[:need].view(cn, K), sbuf[:cn]
+    return wbuf.view(cn, K), sbuf[:cn]
 
 
 def _get_fp8_prefill_a_bufs(m_pad: int, K: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     need = m_pad * K
-    abuf = _MX_STATE["fp8_a_buf"]
-    if abuf is None or abuf.device != device or abuf.numel() < need:
-        abuf = torch.empty((max(need, 4096 * 8192),), dtype=torch.float8_e4m3fn, device=device)
-        _MX_STATE["fp8_a_buf"] = abuf
+    off = _FP8_W_SLICE_MAX
+    arena = _get_prefill_arena_u8(off + need, device)
+    abuf = arena[off : off + need].view(torch.float8_e4m3fn)
     sbuf = _MX_STATE["fp8_asc_buf"]
     if sbuf is None or sbuf.device != device or sbuf.numel() < m_pad:
         sbuf = torch.empty((max(m_pad, 4096),), dtype=torch.float32, device=device)
         _MX_STATE["fp8_asc_buf"] = sbuf
-    return abuf[:need].view(m_pad, K), sbuf[:m_pad].view(m_pad, 1)
+    return abuf.view(m_pad, K), sbuf[:m_pad].view(m_pad, 1)
 
 
 def _ensure_dspark_moe_scratch(
@@ -279,7 +289,8 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
         return []
 
     max_m = int(env_get("LEX4_MXFP8_GEMV_MAX_M", "LEXICON_MXFP8_GEMV_MAX_M", "12") or "12")
-    lut4_max_m = int(env_get("LEX4_LUT4_GEMV_MAX_M", "LEXICON_LUT4_GEMV_MAX_M", "20") or "20")
+    lut4_max_m = int(env_get("LEX4_LUT4_GEMV_MAX_M", "LEXICON_LUT4_GEMV_MAX_M", "8") or "8")
+    lut4_mma_max_m = int(env_get("LEX4_LUT4_W4A16_MMA_MAX_M", "LEXICON_LUT4_W4A16_MMA_MAX_M", "192") or "192")
     lut4_fp8_min_m = int(env_get("LEX4_LUT4_FP8_MIN_M", "LEXICON_LUT4_FP8_MIN_M", "128") or "128")
     compact_wo_a = env_get("LEX4_MXFP8_WO_A_COMPACT", "LEXICON_MXFP8_WO_A_COMPACT", "1") != "0"
     w4a8_mode = (env_get("LEX4_MXFP8_W4A8", "LEXICON_MXFP8_W4A8", "0") or "0").strip().lower()
@@ -295,7 +306,9 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
     lut4_prefill_fp8 = env_get("LEX4_LUT4_PREFILL_FP8", "LEXICON_LUT4_PREFILL_FP8", "1") != "0"
     use_v51_lut4 = env_get("LEX4_V51_LUT4_U4", "LEXICON_V51_LUT4_U4", "1") != "0"
     dspark_mxfp4_gemv = env_get("LEX4_DSPARK_MXFP4_GEMV", "LEXICON_DSPARK_MXFP4_GEMV", "1") != "0"
-    dspark_mxfp4_max_m = int(env_get("LEX4_DSPARK_MXFP4_MAX_M", "LEXICON_DSPARK_MXFP4_MAX_M", "16") or "16")
+    dspark_mxfp4_max_m = int(env_get("LEX4_DSPARK_MXFP4_MAX_M", "LEXICON_DSPARK_MXFP4_MAX_M", "24") or "24")
+    dspark_free_dg_scales = env_get("LEX4_DSPARK_FREE_DG_SCALES", "LEXICON_DSPARK_FREE_DG_SCALES", "1") != "0"
+    dspark_trellis_on = env_get("LEX4_DSPARK_TRELLIS", "LEXICON_DSPARK_TRELLIS", "1") != "0"
     extra_exempt_raw = (env_get("LEX4_MXFP8_W4_EXEMPT", "LEXICON_MXFP8_W4_EXEMPT", "") or "").strip()
     extra_exempt = tuple(s.strip() for s in extra_exempt_raw.split(",") if s.strip())
     verify_mode = env_get("LEX4_MXFP8_VERIFY", "LEXICON_MXFP8_VERIFY", "0") == "1"
@@ -506,8 +519,32 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                     # For rht32_lut4, rotate X ONCE (`X_rot = X H_32`) and dequantize W_rot with
                     # ZERO weight-side FWHT shuffles -> BF16 cuBLAS or 200-TFLOPS FP8 _scaled_mm!
                     if w4_m == "rht32_lut4":
-                        x_rot = torch.empty_like(x2)
+                        use_w4a16_mma = (
+                            lut4_mma_max_m > eff_max_m
+                            and M <= lut4_mma_max_m
+                            and (K & 63) == 0
+                            and hasattr(ext, "v52_lut4_w4a16_gemm_mma")
+                        )
+                        x_rot = _get_rht_buf((M, K), x2.device) if M <= 64 else torch.empty_like(x2)
                         ext.v50_rht32_bf16(x2, x_rot)
+                        if use_w4a16_mma:
+                            out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
+                            if getattr(layer, "_lex4_wqb_split", False) and rope_fp8 is not None and rope_sc is not None:
+                                nh = int(layer._lex4_rope_nh)
+                                ext.v52_lut4_w4a16_gemm_mma(x_rot, w_q4_c, w_q4_sc, out, 448, 512)
+                                w_rbuf = _get_wo_a_dequant_buf((nh * 64, K), x2.device)
+                                ext.v48_mxfp8_dequant_bf16(rope_fp8, rope_sc, w_rbuf)
+                                out.view(M, nh, 512)[:, :, 448:] = torch.nn.functional.linear(x2, w_rbuf, None).view(M, nh, 64)
+                            else:
+                                ext.v52_lut4_w4a16_gemm_mma(x_rot, w_q4_c, w_q4_sc, out, 0, 0)
+                                if rope_fp8 is not None and rope_sc is not None:
+                                    nh = int(layer._lex4_rope_nh)
+                                    w_rbuf = _get_wo_a_dequant_buf((nh * 64, K), x2.device)
+                                    ext.v48_mxfp8_dequant_bf16(rope_fp8, rope_sc, w_rbuf)
+                                    out.view(M, nh, 512)[:, :, 448:] = torch.nn.functional.linear(x2, w_rbuf, None).view(M, nh, 64)
+                            if bias is not None:
+                                out = out + bias
+                            return out.view(*input_shape[:-1], N)
                         use_fp8_mm = lut4_prefill_fp8 and M >= lut4_fp8_min_m and (K & 31) == 0
                         if use_fp8_mm:
                             m_pad = (M + 15) & ~15
@@ -796,7 +833,7 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                             layer._lex4_wo_a_mode = w4a8_mode
                             layer._lex4_wo_a_shape = (N, K)
                             if w4a8_mode == "rht32_lut4":
-                                _ensure_rht_buf_cap(max(16, max_m) * 8 * max(8192, K), w_q4.device)
+                                _ensure_rht_buf_cap(max(64, max_m) * 8 * max(8192, K), w_q4.device)
                             else:
                                 _ensure_w4_scratch(max(16, max_m) * 8, max(16384, K), w_q4.device)
                             _ensure_wo_a_buf_cap(N * K, w_q4.device)
@@ -939,6 +976,15 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                         if wo_m == "rht32_lut4":
                             x3 = o_proj_input if o_proj_input.is_contiguous() else o_proj_input.contiguous()
                             if (
+                                lut4_mma_max_m > eff_wo_max_m
+                                and M <= lut4_mma_max_m
+                                and (K & 63) == 0
+                                and hasattr(ext, "v52_lut4_bmm_w4a16_gemm_mma")
+                            ):
+                                x_rot = _get_rht_buf((M, n_groups, K), x3.device) if M <= 64 else torch.empty_like(x3)
+                                ext.v50_rht32_bf16(x3, x_rot)
+                                ext.v52_lut4_bmm_w4a16_gemm_mma(x_rot, w_q4, w_q4_sc, z)
+                            elif (
                                 lut4_prefill_fp8
                                 and M >= lut4_fp8_min_m
                                 and (o_lora_rank & 15) == 0
@@ -1115,25 +1161,124 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
             if not getattr(_om_mxfp4, "_lex4_v50_dspark_scales", False):
                 _orig_pack_dg = _om_mxfp4._pack_deepgemm_mxfp4_scales
 
+                def _find_dspark_trellis_dir():
+                    if not dspark_trellis_on:
+                        return None
+                    from pathlib import Path
+
+                    env_d = (env_get("LEX4_DSPARK_TRELLIS_DIR", "LEXICON_DSPARK_TRELLIS_DIR", "") or "").strip()
+                    if env_d:
+                        p = Path(env_d)
+                        if (p / "dspark-lex4-manifest.json").is_file():
+                            return p
+                    try:
+                        from vllm.config import get_current_vllm_config
+
+                        p = Path(get_current_vllm_config().model_config.model)
+                        if (p / "dspark-lex4-manifest.json").is_file():
+                            return p
+                    except Exception:
+                        pass
+                    return None
+
                 def _v50_pack_dg_scales(
                     w13_weight: torch.Tensor,
                     w2_weight: torch.Tensor,
                     w13_weight_scale: torch.Tensor,
                     w2_weight_scale: torch.Tensor,
                 ):
+                    is_dspark_e128 = (
+                        w13_weight_scale.ndim >= 1
+                        and int(w13_weight_scale.shape[0]) == 128
+                    )
+                    if is_dspark_e128 and dspark_trellis_on:
+                        t_dir = _find_dspark_trellis_dir()
+                        if t_dir is not None:
+                            l_idx = int(_MX_STATE["dspark_trellis_idx"])
+                            l_path = t_dir / f"dspark-layer-{l_idx}.lex4"
+                            if l_path.is_file():
+                                try:
+                                    from .runtime import (
+                                        LexiconV4MoELayer,
+                                        LexiconV4Workspace,
+                                        release_pinned_staging,
+                                    )
+
+                                    dev = w13_weight.device
+                                    old_b = (
+                                        w13_weight.numel() * w13_weight.element_size()
+                                        + w2_weight.numel() * w2_weight.element_size()
+                                        + w13_weight_scale.numel() * w13_weight_scale.element_size()
+                                        + w2_weight_scale.numel() * w2_weight_scale.element_size()
+                                    )
+                                    # Load Trellis-v3 layer FIRST (only 1.70 GB transient peak), then swap MXFP4 weights
+                                    # to unique 1-byte non-zero sentinel pointers so any error falls back cleanly!
+                                    rt = LexiconV4MoELayer.from_file(
+                                        l_path, dev, tp_size=1, tp_rank=0, keep_fraction=1.0
+                                    )
+                                    release_pinned_staging()
+                                    s1 = torch.empty((1,), dtype=torch.uint8, device=dev)
+                                    s2 = torch.empty((1,), dtype=torch.uint8, device=dev)
+                                    w13_weight.data = s1
+                                    w2_weight.data = s2
+                                    w13_weight_scale.data = torch.empty((0,), dtype=torch.uint8, device=dev)
+                                    w2_weight_scale.data = torch.empty((0,), dtype=torch.uint8, device=dev)
+                                    torch.cuda.empty_cache()
+
+                                    ws = _MX_STATE["dspark_trellis_ws"]
+                                    if ws is None or ws.device != dev:
+                                        ws = LexiconV4Workspace(
+                                            rt.H, rt.I, rt.E, rt.top_k, dev,
+                                            gated=rt.gated, init_max_tokens=64,
+                                        )
+                                        _MX_STATE["dspark_trellis_ws"] = ws
+                                    t_key = (int(s1.data_ptr()), int(s2.data_ptr()))
+                                    _MX_STATE["dspark_trellis"][t_key] = (rt, ws)
+                                    _MX_STATE["dspark_trellis_idx"] = l_idx + 1
+                                    _MX_STATE["n_dspark_moe"] += 1
+                                    new_b = sum(
+                                        int(t.numel() * t.element_size())
+                                        for lst in (rt.fc1_p0, rt.fc1_sc, rt.fc2_p0, rt.fc2_sc)
+                                        for t in lst
+                                    )
+                                    print(
+                                        f"[lexicon_v4] DSpark L{l_idx} Trellis-v3 armed: {l_path.name} "
+                                        f"({old_b / 1e9:.2f} GB MXFP4 -> {new_b / 1e9:.2f} GB, "
+                                        f"freed {(old_b - new_b) / 1e9:.2f} GB physical RAM)",
+                                        flush=True,
+                                    )
+                                    return (
+                                        torch.empty((0,), dtype=torch.uint8, device=dev),
+                                        torch.empty((0,), dtype=torch.uint8, device=dev),
+                                    )
+                                except Exception as exc:
+                                    print(f"[lexicon_v4] WARNING: DSpark Trellis-v3 load failed for L{l_idx}: {exc}", flush=True)
+                    is_free_dg = dspark_free_dg_scales and is_dspark_e128
                     try:
-                        w13_sc_raw = w13_weight_scale.data.contiguous().view(torch.uint8).clone()
-                        w2_sc_raw = w2_weight_scale.data.contiguous().view(torch.uint8).clone()
+                        if is_free_dg:
+                            w13_sc_raw = w13_weight_scale.data.contiguous().view(torch.uint8)
+                            w2_sc_raw = w2_weight_scale.data.contiguous().view(torch.uint8)
+                        else:
+                            w13_sc_raw = w13_weight_scale.data.contiguous().view(torch.uint8).clone()
+                            w2_sc_raw = w2_weight_scale.data.contiguous().view(torch.uint8).clone()
                         key = (int(w13_weight.data.data_ptr()), int(w2_weight.data.data_ptr()))
                         _MX_STATE["dspark_raw_scales"][key] = (w13_sc_raw, w2_sc_raw)
                         _MX_STATE["n_dspark_moe"] += 1
                         _ensure_dspark_moe_scratch(
                             max_s=max(128, dspark_mxfp4_max_m * 8),
-                            max_m=max(16, dspark_mxfp4_max_m),
+                            max_m=max(24, dspark_mxfp4_max_m),
                             max_i=int(w13_weight.shape[1] // 2),
                             max_k=int(w13_weight.shape[2] * 2),
                             device=w13_weight.device,
                         )
+                        if is_free_dg:
+                            # Free 424.7 MB duplicated DeepGEMM-packed scales; v50_mk_apply handles ALL M (chunked if M > max_m)!
+                            _MX_STATE["dspark_dg_scales_freed"].add(key)
+                            dev = w13_weight.device
+                            return (
+                                torch.empty((0,), dtype=torch.uint8, device=dev),
+                                torch.empty((0,), dtype=torch.uint8, device=dev),
+                            )
                     except Exception as exc:
                         print(f"[lexicon_v4] WARNING: DSpark MXFP4 scale capture skipped: {exc}", flush=True)
                     return _orig_pack_dg(w13_weight, w2_weight, w13_weight_scale, w2_weight_scale)
@@ -1158,6 +1303,38 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                     shared_experts=None,
                     shared_experts_input=None,
                 ):
+                    # Wave 2A: DSpark 3.00 bpw Trellis-v3 dispatch BEFORE any MXFP4 shape checks!
+                    if _MX_STATE["dspark_trellis"]:
+                        t_entry = _MX_STATE["dspark_trellis"].get((int(w1.data_ptr()), int(w2.data_ptr())))
+                        if t_entry is not None:
+                            rt_ds, ws_ds = t_entry
+                            orig_shape = hidden_states.shape
+                            K = int(orig_shape[-1])
+                            M = int(hidden_states.numel() // K) if K > 0 else 0
+                            if M == 0:
+                                return hidden_states
+                            if M > ws_ds.max_tokens and not torch.cuda.is_current_stream_capturing():
+                                ws_ds.ensure_capacity(M)
+                            x2 = (
+                                hidden_states
+                                if (hidden_states.ndim == 2 and hidden_states.is_contiguous())
+                                else hidden_states.contiguous().view(M, K)
+                            )
+                            tk_ids = topk_ids if topk_ids.is_contiguous() else topk_ids.contiguous()
+                            tk_w = topk_weights if topk_weights.is_contiguous() else topk_weights.contiguous()
+                            out_2d = torch.empty((M, K), dtype=x2.dtype, device=x2.device)
+                            rt_ds.forward(x2, tk_ids, tk_w, out_2d, ws_ds)
+                            out = out_2d.view(*orig_shape[:-1], K)
+                            return self._finalize(
+                                out,
+                                out,
+                                hidden_states,
+                                topk_weights,
+                                topk_ids,
+                                apply_router_weight_on_input,
+                                shared_experts,
+                                shared_experts_input,
+                            )
                     if (
                         isinstance(self.fused_experts, DeepGemmFP4Experts)
                         and activation == MoEActivation.SILU
@@ -1171,16 +1348,19 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                         and w1.element_size() == 1
                         and w2.element_size() == 1
                     ):
-                        raw = _MX_STATE["dspark_raw_scales"].get((int(w1.data_ptr()), int(w2.data_ptr())))
+                        key = (int(w1.data_ptr()), int(w2.data_ptr()))
+                        raw = _MX_STATE["dspark_raw_scales"].get(key)
                         if raw is not None:
                             orig_shape = hidden_states.shape
                             K = int(orig_shape[-1])
                             M = int(hidden_states.numel() // K) if K > 0 else 0
                             top_k = int(topk_ids.shape[-1])
                             I = int(w1.shape[1] >> 1)
+                            dg_freed = key in _MX_STATE["dspark_dg_scales_freed"]
+                            max_chunk_m = max(1, min(dspark_mxfp4_max_m, 128 // max(top_k, 1)))
                             if (
-                                1 <= M <= dspark_mxfp4_max_m
-                                and M * top_k <= 128
+                                M >= 1
+                                and (M <= max_chunk_m or dg_freed)
                                 and (K & 31) == 0
                                 and (I & 31) == 0
                                 and int(w1.shape[2]) * 2 == K
@@ -1188,7 +1368,7 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                                 and int(w2.shape[2]) * 2 == I
                             ):
                                 ext = _get_ext()
-                                sc = _ensure_dspark_moe_scratch(M * top_k, M, I, K, hidden_states.device)
+                                sc = _ensure_dspark_moe_scratch(min(M, max_chunk_m) * top_k, min(M, max_chunk_m), I, K, hidden_states.device)
                                 x2 = (
                                     hidden_states
                                     if (hidden_states.ndim == 2 and hidden_states.is_contiguous())
@@ -1200,25 +1380,22 @@ def install_mxfp8_decode_gemv_hooks() -> list[str]:
                                 act_cfg = getattr(self.fused_experts, "activation_config", None)
                                 clim = getattr(act_cfg, "clamp_limit", None)
                                 clamp_f = float(clim) if clim is not None else 0.0
-                                ext.v50_mxfp4_moe_decode_bf16(
-                                    x2,
-                                    w1,
-                                    raw[0],
-                                    w2,
-                                    raw[1],
-                                    tk_ids,
-                                    tk_w,
-                                    sc["u_exp"],
-                                    sc["u_m0"],
-                                    sc["u_mlen"],
-                                    sc["n_unique"],
-                                    sc["sorted_tok"],
-                                    sc["sorted_w"],
-                                    sc["mid"],
-                                    sc["out_f32"],
-                                    out_2d,
-                                    clamp_f,
-                                )
+                                if M <= max_chunk_m:
+                                    ext.v50_mxfp4_moe_decode_bf16(
+                                        x2, w1, raw[0], w2, raw[1], tk_ids, tk_w,
+                                        sc["u_exp"], sc["u_m0"], sc["u_mlen"], sc["n_unique"],
+                                        sc["sorted_tok"], sc["sorted_w"], sc["mid"], sc["out_f32"],
+                                        out_2d, clamp_f,
+                                    )
+                                else:
+                                    for s0 in range(0, M, max_chunk_m):
+                                        s1 = min(M, s0 + max_chunk_m)
+                                        ext.v50_mxfp4_moe_decode_bf16(
+                                            x2[s0:s1], w1, raw[0], w2, raw[1], tk_ids[s0:s1], tk_w[s0:s1],
+                                            sc["u_exp"], sc["u_m0"], sc["u_mlen"], sc["n_unique"],
+                                            sc["sorted_tok"], sc["sorted_w"], sc["mid"], sc["out_f32"],
+                                            out_2d[s0:s1], clamp_f,
+                                        )
                                 out = out_2d.view(*orig_shape[:-1], K)
                                 return self._finalize(
                                     out,

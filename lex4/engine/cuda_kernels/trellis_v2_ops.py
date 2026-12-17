@@ -1384,13 +1384,20 @@ __global__ void v43_fused_route_resident_kernel(
     const LOGIT_T* __restrict__ logits_ptr,
     const void*    __restrict__ bias_ptr,
     bool                        bias_bf16,
+    const void*    __restrict__ bias_vl_ptr,
+    bool                        bias_vl_bf16,
+    const void*    __restrict__ input_ids_ptr,
+    bool                        ids_i32,
+    int                         ids_len,
+    int                         image_sentinel_lo,
     const int32_t* __restrict__ e_to_loc_ptr,
     int32_t*       __restrict__ out_ids_ptr,
     float*         __restrict__ out_w_ptr,
     int32_t*       __restrict__ flags_ptr,
     int32_t*       __restrict__ mass_ptr,
     const uint8_t* __restrict__ alive_mask_ptr,
-    int T, int E, int top_k, bool renormalize, float scale, float miss_thr)
+    int T, int E, int top_k, bool renormalize, float scale, float miss_thr,
+    bool zero_drop, float rank1_miss_thr)
 {
     const int tok = blockIdx.x;
     if (tok >= T) return;
@@ -1460,14 +1467,25 @@ __global__ void v43_fused_route_resident_kernel(
         }
     }
 
+    // Warp-uniform multimodal bias_vl selection (DeepSeek-V4.1 image sentinel tokens [lo, lo + 5))
+    bool is_img = false;
+    if (bias_vl_ptr != nullptr && input_ids_ptr != nullptr && image_sentinel_lo > 0 && tok < ids_len) {
+        int64_t tid_v = ids_i32
+            ? static_cast<int64_t>(reinterpret_cast<const int32_t*>(input_ids_ptr)[tok])
+            : reinterpret_cast<const int64_t*>(input_ids_ptr)[tok];
+        is_img = (tid_v >= image_sentinel_lo && tid_v < image_sentinel_lo + 5);
+    }
+    const void* act_bias_ptr  = is_img ? bias_vl_ptr  : bias_ptr;
+    const bool  act_bias_bf16 = is_img ? bias_vl_bf16 : bias_bf16;
+
     #pragma unroll
     for (int i = 0; i < MAX_PER_LANE; ++i) {
         int e = lane + (i << 5);
         if (e < E) {
             float b = 0.0f;
-            if (bias_ptr != nullptr) {
-                b = bias_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(bias_ptr)[e])
-                              : reinterpret_cast<const float*>(bias_ptr)[e];
+            if (act_bias_ptr != nullptr) {
+                b = act_bias_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(act_bias_ptr)[e])
+                                  : reinterpret_cast<const float*>(act_bias_ptr)[e];
             }
             sel[i] = scores[i] + b;
             if (e_to_loc_ptr[e] >= 0) res_mask |= (1u << i);
@@ -1478,7 +1496,7 @@ __global__ void v43_fused_route_resident_kernel(
 
     int raw_id_k = 0, raw_res_k = 1;
     float raw_sc_k = 0.0f;
-    int out_id_k = 0;
+    int out_id_k = -1;
     float out_sc_k = 0.0f;
     int n_res_kept = 0;
 
@@ -1521,7 +1539,8 @@ __global__ void v43_fused_route_resident_kernel(
     if ((flags_ptr != nullptr || mass_ptr != nullptr) && lane < top_k && raw_id_k >= 0) {
         float sh = raw_sc_k / raw_w_sum;
         if (flags_ptr != nullptr) {
-            int fv = raw_res_k ? 1 : ((sh >= miss_thr) ? 2 : 0);
+            bool admit = (sh >= miss_thr) || (lane == 0 && rank1_miss_thr > 0.0f && sh >= rank1_miss_thr);
+            int fv = raw_res_k ? 1 : (admit ? 2 : 0);
             if (fv > 0) atomicMax(flags_ptr + raw_id_k, fv);
         }
         if (mass_ptr != nullptr) {
@@ -1531,12 +1550,13 @@ __global__ void v43_fused_route_resident_kernel(
     }
 
     float out_w_sum = raw_w_sum;
-    if (n_res_kept < top_k) {
+    if (n_res_kept < top_k && (!zero_drop || n_res_kept == 0)) {
         #pragma unroll
         for (int i = 0; i < MAX_PER_LANE; ++i) {
             if (!((res_mask >> i) & 1u)) sel[i] = -1e38f;
         }
-        for (int slot = n_res_kept; slot < top_k; ++slot) {
+        const int slot_end = zero_drop ? 1 : top_k;
+        for (int slot = n_res_kept; slot < slot_end; ++slot) {
             float best_v = -1e38f;
             int best_e = -1;
             #pragma unroll
@@ -1558,19 +1578,22 @@ __global__ void v43_fused_route_resident_kernel(
                 int e = lane + (i << 5);
                 if (e == best_e) { b_sc = scores[i]; sel[i] = -1e38f; }
             }
-            b_sc = __shfl_sync(0xFFFFFFFFu, b_sc, best_e & 31);
-            if (lane == slot) { out_id_k = max(best_e, 0); out_sc_k = b_sc; }
+            b_sc = __shfl_sync(0xFFFFFFFFu, b_sc, (best_e >= 0 ? (best_e & 31) : 0));
+            if (lane == slot) {
+                if (best_e >= 0) { out_id_k = best_e; out_sc_k = b_sc; }
+                else             { out_id_k = -1;     out_sc_k = 0.0f; }
+            }
         }
-        out_w_sum = (lane < top_k) ? out_sc_k : 0.0f;
+        float res_sum = (lane < top_k && out_id_k >= 0) ? out_sc_k : 0.0f;
         #pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) out_w_sum += __shfl_xor_sync(0xFFFFFFFFu, out_w_sum, off);
-        out_w_sum = fmaxf(out_w_sum, 1e-7f);
+        for (int off = 16; off >= 1; off >>= 1) res_sum += __shfl_xor_sync(0xFFFFFFFFu, res_sum, off);
+        out_w_sum = zero_drop ? fmaxf(res_sum, raw_w_sum) : fmaxf(res_sum, 1e-7f);
     }
 
     if (lane < top_k) {
-        float w = renormalize ? (out_sc_k / out_w_sum) : out_sc_k;
+        float w = (out_id_k >= 0) ? ((renormalize ? (out_sc_k / out_w_sum) : out_sc_k) * scale) : 0.0f;
         out_ids_ptr[(int64_t)tok * top_k + lane] = out_id_k;
-        out_w_ptr[(int64_t)tok * top_k + lane]   = w * scale;
+        out_w_ptr[(int64_t)tok * top_k + lane]   = w;
     }
 }
 
@@ -1833,34 +1856,41 @@ void v43_trellis_unique_decode_gemm(
     }
 }
 
-void v43_fused_route_resident(
+void v52_fused_route_resident(
     torch::Tensor logits, torch::Tensor bias, torch::Tensor e_to_loc,
     torch::Tensor out_ids, torch::Tensor out_w,
     torch::Tensor flags, torch::Tensor mass,
     torch::Tensor alive_mask,
-    int top_k, int score_mode, bool renormalize, double scale, double miss_thr)
+    torch::Tensor bias_vl, torch::Tensor input_ids, int image_sentinel_lo,
+    int top_k, int score_mode, bool renormalize, double scale, double miss_thr,
+    bool zero_drop, double rank1_miss_thr)
 {
     int T = (int)logits.size(0), E = (int)logits.size(1);
     if (T <= 0) return;
-    TORCH_CHECK(E <= 1024 && top_k <= 32, "v43_fused_route_resident requires E<=1024, top_k<=32");
-    TORCH_CHECK(score_mode >= 0 && score_mode <= 2, "v43_fused_route_resident score_mode must be 0(softmax), 1(sigmoid), or 2(sqrtsoftplus)");
+    TORCH_CHECK(E <= 1024 && top_k <= 32, "v52_fused_route_resident requires E<=1024, top_k<=32");
+    TORCH_CHECK(score_mode >= 0 && score_mode <= 2, "v52_fused_route_resident score_mode must be 0(softmax), 1(sigmoid), or 2(sqrtsoftplus)");
     auto stream = at::cuda::getCurrentCUDAStream();
-    const void* bp = (bias.numel() > 0) ? bias.data_ptr() : nullptr;
-    bool bias_bf16 = (bp != nullptr) && (bias.scalar_type() == torch::kBFloat16);
+    const void* bp   = (bias.numel() > 0) ? bias.data_ptr() : nullptr;
+    bool bias_bf16   = (bp != nullptr) && (bias.scalar_type() == torch::kBFloat16);
+    const void* bvlp = (bias_vl.numel() >= E) ? bias_vl.data_ptr() : nullptr;
+    bool bvl_bf16    = (bvlp != nullptr) && (bias_vl.scalar_type() == torch::kBFloat16);
+    const void* idsp = (input_ids.numel() > 0) ? input_ids.data_ptr() : nullptr;
+    bool ids_i32     = (idsp != nullptr) && (input_ids.scalar_type() == torch::kInt32);
+    int ids_len      = (idsp != nullptr) ? (int)input_ids.numel() : 0;
     const int32_t* elp = e_to_loc.data_ptr<int32_t>();
     int32_t* oip = out_ids.data_ptr<int32_t>();
     float*   owp = out_w.data_ptr<float>();
     int32_t* fp  = (flags.numel() > 0) ? flags.data_ptr<int32_t>() : nullptr;
     int32_t* mp  = (mass.numel() > 0)  ? mass.data_ptr<int32_t>()  : nullptr;
     const uint8_t* amp = (alive_mask.numel() >= 64) ? alive_mask.data_ptr<uint8_t>() : nullptr;
-    float sc = (float)scale, mt = (float)miss_thr;
+    float sc = (float)scale, mt = (float)miss_thr, r1t = (float)rank1_miss_thr;
     bool l_bf16 = (logits.scalar_type() == torch::kBFloat16);
 
     auto dispatch_e = [&]<typename LT, int SM>() {
         const LT* lp = reinterpret_cast<const LT*>(logits.data_ptr());
-        if (E <= 320)      v43_fused_route_resident_kernel<LT, SM, 10><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, amp, T, E, top_k, renormalize, sc, mt);
-        else if (E <= 512) v43_fused_route_resident_kernel<LT, SM, 16><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, amp, T, E, top_k, renormalize, sc, mt);
-        else               v43_fused_route_resident_kernel<LT, SM, 32><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, elp, oip, owp, fp, mp, amp, T, E, top_k, renormalize, sc, mt);
+        if (E <= 320)      v43_fused_route_resident_kernel<LT, SM, 10><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, bvlp, bvl_bf16, idsp, ids_i32, ids_len, image_sentinel_lo, elp, oip, owp, fp, mp, amp, T, E, top_k, renormalize, sc, mt, zero_drop, r1t);
+        else if (E <= 512) v43_fused_route_resident_kernel<LT, SM, 16><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, bvlp, bvl_bf16, idsp, ids_i32, ids_len, image_sentinel_lo, elp, oip, owp, fp, mp, amp, T, E, top_k, renormalize, sc, mt, zero_drop, r1t);
+        else               v43_fused_route_resident_kernel<LT, SM, 32><<<T, 32, 0, stream>>>(lp, bp, bias_bf16, bvlp, bvl_bf16, idsp, ids_i32, ids_len, image_sentinel_lo, elp, oip, owp, fp, mp, amp, T, E, top_k, renormalize, sc, mt, zero_drop, r1t);
     };
     if (!l_bf16) {
         if (score_mode == 0)      dispatch_e.template operator()<float, 0>();
@@ -1871,6 +1901,21 @@ void v43_fused_route_resident(
         else if (score_mode == 1) dispatch_e.template operator()<__nv_bfloat16, 1>();
         else                      dispatch_e.template operator()<__nv_bfloat16, 2>();
     }
+}
+
+void v43_fused_route_resident(
+    torch::Tensor logits, torch::Tensor bias, torch::Tensor e_to_loc,
+    torch::Tensor out_ids, torch::Tensor out_w,
+    torch::Tensor flags, torch::Tensor mass,
+    torch::Tensor alive_mask,
+    int top_k, int score_mode, bool renormalize, double scale, double miss_thr)
+{
+    auto empty_f32 = torch::empty({0}, logits.options().dtype(torch::kFloat32));
+    auto empty_i32 = torch::empty({0}, logits.options().dtype(torch::kInt32));
+    v52_fused_route_resident(
+        logits, bias, e_to_loc, out_ids, out_w, flags, mass, alive_mask,
+        empty_f32, empty_i32, 0, top_k, score_mode, renormalize, scale, miss_thr,
+        false, 0.0);
 }
 
 void v43_sm_copy_batch_u4(

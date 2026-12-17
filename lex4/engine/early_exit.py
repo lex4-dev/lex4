@@ -321,6 +321,12 @@ def install_hooks(plugin_state: dict[str, Any]) -> None:
         _orig_dsp_propose = _dsp.DSparkSpeculator.propose
 
         def _ee_dsp_propose(self_spec, input_batch, *args, **kwargs):
+            # Reset target early-exit mask BEFORE DSpark runs! DSpark shares DeepseekV4FlashInferMLASparseImpl
+            # (swa_only=True); without this reset, SWA_ALIVE_SKIP blinds DSpark's draft positions 2..5!
+            if tau > 0.0 and not torch.cuda.is_current_stream_capturing():
+                ws_pre = _get_workspace(plugin_state)
+                if ws_pre is not None:
+                    ws_pre.alive_mask_buf[:64].fill_(1)
             res = _orig_dsp_propose(self_spec, input_batch, *args, **kwargs)
             dummy_run = bool(kwargs.get("dummy_run", False))
             is_profile = bool(kwargs.get("is_profile", False))
@@ -424,15 +430,21 @@ def install_hooks(plugin_state: dict[str, Any]) -> None:
         ws = _get_workspace(plugin_state)
         ib = _EE_STATE["last_input_batch"]
         q = int(desc.uniform_token_count) if desc.uniform_token_count is not None else 1
+        active_tg = False
         if desc.cg_mode == CUDAGraphMode.FULL and q >= 2:
             _update_alive_mask(
                 ws, ib, tau=tau, mode=mode, min_drafts=min_drafts, max_t=max_t,
                 num_tokens_padded=int(desc.num_tokens), q_override=q,
             )
+            active_tg = True
         elif ws is not None and tau > 0.0:
             ws.alive_mask_buf[:64].fill_(1)
             _EE_STATE["active_logits_n"] = 0
-        return _orig_run_fg(self_mgr, desc)
+        _EE_STATE["in_target_graph"] = active_tg
+        try:
+            return _orig_run_fg(self_mgr, desc)
+        finally:
+            _EE_STATE["in_target_graph"] = False
 
     _cgu.ModelCudaGraphManager.run_fullgraph = _ee_run_fullgraph
 
@@ -441,6 +453,7 @@ def install_hooks(plugin_state: dict[str, Any]) -> None:
         _orig_run_pw = _cgu.ModelCudaGraphManager.run_pw_graph
 
         def _ee_run_pw_graph(self_mgr, model, model_inputs):
+            active_tg = False
             if (
                 tau > 0.0
                 and getattr(self_mgr, "_graphs_captured", False)
@@ -456,7 +469,12 @@ def install_hooks(plugin_state: dict[str, Any]) -> None:
                     ws, ib, tau=tau, mode=mode, min_drafts=min_drafts, max_t=max_t,
                     num_tokens_padded=n_pad, q_override=None,
                 )
-            return _orig_run_pw(self_mgr, model, model_inputs)
+                active_tg = _EE_STATE.get("active_logits_n", 0) > 0
+            _EE_STATE["in_target_graph"] = active_tg
+            try:
+                return _orig_run_pw(self_mgr, model, model_inputs)
+            finally:
+                _EE_STATE["in_target_graph"] = False
 
         _cgu.ModelCudaGraphManager.run_pw_graph = _ee_run_pw_graph
 

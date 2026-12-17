@@ -311,7 +311,7 @@ def test_v47_lmhead_2stage_exact() -> None:
     w = (torch.randn((V, K), device=dev) * 0.03).to(torch.bfloat16)
     w_i8, w_i8_sc = quantize_weight_per_channel_i8(w)
     w_q2, w_q2_sc = quantize_weight_2bit_screen(w)
-    n_cands = ((V + 255) // 256) * 4
+    n_cands = ((V + 255) // 256) * 8
     for M in (1, 3, 8):
         x = torch.randn((M, K), dtype=torch.bfloat16, device=dev)
         # Inject strong signal into random target rows so top-16 is sharply separated

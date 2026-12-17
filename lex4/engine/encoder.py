@@ -71,7 +71,9 @@ class MoEModelSpec:
     moe_layers: list[int]
 
 
-def parse_moe_model_spec(model_dir: str | Path, fallback_dir: str | Path | None = None) -> MoEModelSpec:
+def parse_moe_model_spec(
+    model_dir: str | Path, fallback_dir: str | Path | None = None, *, dspark: bool = False
+) -> MoEModelSpec:
     """Parse universal MoE geometry from HuggingFace `config.json` (flat or nested `text_config`)."""
     cfg_path = Path(model_dir) / "config.json"
     if not cfg_path.exists() and fallback_dir is not None:
@@ -81,25 +83,30 @@ def parse_moe_model_spec(model_dir: str | Path, fallback_dir: str | Path | None 
     arch = str(cfg.get("model_type") or cfg_raw.get("model_type") or "unknown_moe")
     H = int(cfg["hidden_size"])
     I = int(cfg.get("moe_intermediate_size") or cfg["intermediate_size"])
-    E = int(cfg.get("n_routed_experts") or cfg.get("num_local_experts") or cfg.get("num_experts"))
-    top_k = int(cfg.get("num_experts_per_tok") or cfg.get("top_k", 8))
+    if dspark:
+        E = int(cfg.get("dspark_n_routed_experts") or cfg.get("n_routed_experts") or 128)
+        top_k = int(cfg.get("dspark_num_experts_per_tok") or cfg.get("num_experts_per_tok") or 3)
+        n_mtp = int(cfg.get("num_nextn_predict_layers") or cfg.get("dspark_num_hidden_layers") or 3)
+        moe_layers = list(range(n_mtp))
+    else:
+        E = int(cfg.get("n_routed_experts") or cfg.get("num_local_experts") or cfg.get("num_experts"))
+        top_k = int(cfg.get("num_experts_per_tok") or cfg.get("top_k", 8))
+        n_layers = int(cfg["num_hidden_layers"])
+        if "mlp_layer_types" in cfg:
+            moe_layers = [i for i, t in enumerate(cfg["mlp_layer_types"]) if t == "sparse"]
+        else:
+            first_dense = int(cfg.get("first_k_dense_replace", 0))
+            freq = int(cfg.get("moe_layer_freq", 1))
+            moe_layers = [i for i in range(first_dense, n_layers) if (i - first_dense) % freq == 0]
     act = str(cfg.get("hidden_act", "silu"))
     lim = cfg.get("swiglu_limit")
     lim_f = float(lim) if lim is not None else None
     scoring = str(cfg.get("scoring_func", "softmax"))
     rscale = float(cfg.get("routed_scaling_factor", 1.0))
     norm_p = bool(cfg.get("norm_topk_prob", True))
-    n_layers = int(cfg["num_hidden_layers"])
-
-    if "mlp_layer_types" in cfg:
-        moe_layers = [i for i, t in enumerate(cfg["mlp_layer_types"]) if t == "sparse"]
-    else:
-        first_dense = int(cfg.get("first_k_dense_replace", 0))
-        freq = int(cfg.get("moe_layer_freq", 1))
-        moe_layers = [i for i in range(first_dense, n_layers) if (i - first_dense) % freq == 0]
 
     return MoEModelSpec(
-        model_arch=arch,
+        model_arch=f"{arch}_dspark" if dspark else arch,
         hidden_size=H,
         intermediate_size=I,
         num_experts=E,
@@ -256,18 +263,32 @@ class UniversalMoESource:
     as used by Qwen4-35B-A3B and Llama-4), while strictly excluding `mtp.`/`dspark.` draft layers.
     """
 
-    def __init__(self, source_dir: str | Path, spec: MoEModelSpec, non_moe_dir: str | Path | None = None):
+    def __init__(
+        self,
+        source_dir: str | Path,
+        spec: MoEModelSpec,
+        non_moe_dir: str | Path | None = None,
+        *,
+        dspark: bool = False,
+    ):
         self.source_dir = Path(source_dir)
         self.non_moe_dir = Path(non_moe_dir) if non_moe_dir else self.source_dir
         self.spec = spec
+        self.dspark = bool(dspark)
         self.layer_shards: dict[int, list[str]] = {L: [] for L in spec.moe_layers}
-        self.layer_prefix: str = "model.layers."
-        self.experts_subpath: str = ".mlp.experts."
+        self.layer_prefix: str = "mtp." if self.dspark else "model.layers."
+        self.experts_subpath: str = ".ffn.experts." if self.dspark else ".mlp.experts."
         self.bias_map: dict[int, tuple[str, str]] = {}
         self._index_shards()
 
-    @staticmethod
-    def _parse_layer_key(k: str) -> tuple[str, int] | None:
+    def _parse_layer_key(self, k: str) -> tuple[str, int] | None:
+        if self.dspark:
+            if not k.startswith("mtp."):
+                return None
+            parts = k.split(".")
+            if len(parts) < 3 or not parts[1].isdigit():
+                return None
+            return "mtp.", int(parts[1])
         if _is_mtp_key(k):
             return None
         parts = k.split(".")
@@ -1188,12 +1209,13 @@ def make_uniform_allocation(
     layers: list[int] | None = None,
     non_moe_dir: str | Path | None = None,
     codec: str = "trellis_l14",
+    dspark: bool = False,
 ) -> Path:
     """Emit a uniform-tier allocation JSON (e.g. tier=4 -> 4.00 bpw, tier=6 -> 5.00 bpw) without Stage 1."""
     n_tiers = codec_num_tiers(codec)
     if not (0 <= int(tier) < n_tiers):
         raise ValueError(f"Uniform tier must be in 0..{n_tiers - 1} for codec={codec}, got {tier}")
-    spec = parse_moe_model_spec(source_dir, fallback_dir=non_moe_dir)
+    spec = parse_moe_model_spec(source_dir, fallback_dir=non_moe_dir, dspark=dspark)
     target_layers = layers if layers is not None else spec.moe_layers
     Path(work_dir).mkdir(parents=True, exist_ok=True)
     sc_bpw = scale_overhead_bpw(spec.hidden_size, spec.intermediate_size, spec.gated)
@@ -1361,6 +1383,7 @@ def run_stage2_encode_datafree(
     codec: str = "trellis_l14_v3",
     verify_tokens: int = 32,
     device: torch.device | str = "cuda:0",
+    dspark: bool = False,
 ) -> Path:
     """Data-free Hadamard + Trellis-L14 v3 encoder (zero activation capture required!).
 
@@ -1371,10 +1394,10 @@ def run_stage2_encode_datafree(
     assert codec in ("trellis_l14_v3", "trellis_l14"), f"Data-free encode expects trellis_l14_v3 or trellis_l14, got {codec}"
     dev = torch.device(device)
     torch.backends.cuda.matmul.allow_tf32 = False
-    spec = parse_moe_model_spec(source_dir, fallback_dir=non_moe_dir)
+    spec = parse_moe_model_spec(source_dir, fallback_dir=non_moe_dir, dspark=dspark)
     alloc = json.loads(Path(alloc_json).read_text())
     target_layers = layers if layers is not None else spec.moe_layers
-    src = UniversalMoESource(source_dir, spec, non_moe_dir=non_moe_dir)
+    src = UniversalMoESource(source_dir, spec, non_moe_dir=non_moe_dir, dspark=dspark)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1393,7 +1416,9 @@ def run_stage2_encode_datafree(
     fc1_n = (2 * I) if spec.gated else I
     ws_eval = LexiconV4Workspace(H, I, E, spec.top_k, dev, gated=spec.gated, init_max_tokens=max(64, verify_tokens))
 
-    manifest_path = out_dir / "lex4-manifest.json"
+    manifest_name = "dspark-lex4-manifest.json" if dspark else "lex4-manifest.json"
+    layer_fname = (lambda l: f"dspark-layer-{l}.lex4") if dspark else (lambda l: f"lex4-layer-{l:05d}.lex4")
+    manifest_path = out_dir / manifest_name
     manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {
         "schema": "lexicon_v4",
         "version": 3 if is_v3 else 2,
@@ -1420,11 +1445,11 @@ def run_stage2_encode_datafree(
 
     todo_layers = [
         L for L in target_layers
-        if not ((out_dir / f"lex4-layer-{L:05d}.lex4").exists() and str(L) in manifest["layers"])
+        if not ((out_dir / layer_fname(L)).exists() and str(L) in manifest["layers"])
     ]
     for L in target_layers:
         if L not in todo_layers:
-            print(f"[Stage2-DataFree] L{L:02d}: lex4-layer-{L:05d}.lex4 exists -> skip", flush=True)
+            print(f"[Stage2-DataFree] L{L:02d}: {layer_fname(L)} exists -> skip", flush=True)
 
     def _load_one_layer(L_id: int):
         raw = src.try_load_layer_raw_mxfp4(L_id)
@@ -1449,7 +1474,7 @@ def run_stage2_encode_datafree(
     with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
         next_fut = prefetch_pool.submit(_load_one_layer, todo_layers[0]) if todo_layers else None
         for li, L in enumerate(todo_layers):
-            fname = f"lex4-layer-{L:05d}.lex4"
+            fname = layer_fname(L)
             fpath = out_dir / fname
             tL = time.perf_counter()
             l_alloc = alloc["layers"][str(L)]
@@ -1637,7 +1662,9 @@ def run_stage2_encode(
 
     ver_num = 3 if is_trellis_v3 else (2 if is_trellis_v2 else 1)
     rec_ver = "4.4_trellis_l14_v3" if is_trellis_v3 else ("4.2_trellis_l14" if is_trellis_v2 else "4.1_multidomain_e2e")
-    manifest_path = out_dir / "lex4-manifest.json"
+    manifest_name = "dspark-lex4-manifest.json" if dspark else "lex4-manifest.json"
+    layer_fname = (lambda l: f"dspark-layer-{l}.lex4") if dspark else (lambda l: f"lex4-layer-{l:05d}.lex4")
+    manifest_path = out_dir / manifest_name
     manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {
         "schema": "lexicon_v4",
         "version": ver_num,
@@ -1987,6 +2014,7 @@ def main(argv: list[str] | None = None) -> int:
     pu.add_argument("--non-moe-dir", default=None)
     pu.add_argument("--layers", default=None)
     pu.add_argument("--codec", choices=("trellis_l14_v3", "trellis_l14", "symvq"), default="trellis_l14")
+    pu.add_argument("--dspark", action="store_true", help="Target DSpark draft MoE layers (mtp.0..2)")
 
     phc = sub.add_parser("hotcold", help="Emit two-zone Hot/Cold allocation JSON for NVMe-paged serving")
     phc.add_argument("--source-dir", required=True)
@@ -2010,6 +2038,7 @@ def main(argv: list[str] | None = None) -> int:
     p2df.add_argument("--verify-tokens", type=int, default=32)
     p2df.add_argument("--codec", choices=("trellis_l14_v3", "trellis_l14"), default="trellis_l14_v3")
     p2df.add_argument("--device", default="cuda:0")
+    p2df.add_argument("--dspark", action="store_true", help="Encode DSpark draft layers -> dspark-layer-{L}.lex4")
 
     p2 = sub.add_parser("stage2", help="Stage 2: encode `.lex4` layer files + GPU self-verify")
     p2.add_argument("--source-dir", required=True)
@@ -2048,7 +2077,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "uniform":
         make_uniform_allocation(
             args.source_dir, args.work_dir, tier=args.tier,
-            layers=layers, non_moe_dir=args.non_moe_dir, codec=args.codec,
+            layers=layers, non_moe_dir=args.non_moe_dir, codec=args.codec, dspark=args.dspark,
         )
     elif args.cmd == "hotcold":
         make_hotcold_allocation(
@@ -2063,7 +2092,7 @@ def main(argv: list[str] | None = None) -> int:
         run_stage2_encode_datafree(
             args.source_dir, args.alloc_json, args.output_dir,
             non_moe_dir=args.non_moe_dir, layers=layers,
-            codec=args.codec, verify_tokens=args.verify_tokens, device=args.device,
+            codec=args.codec, verify_tokens=args.verify_tokens, device=args.device, dspark=args.dspark,
         )
     elif args.cmd == "stage2":
         run_stage2_encode(

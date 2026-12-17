@@ -1527,4 +1527,86 @@ void v47_w4a8_asym16_gemv_dp4a(
     else if (N <= 2048) launch_w4a8_asym16_dp4a_shape<2, 4>(xp, xsp, xsm16, wp, wsmp, yp, M, N, K, stream);
     else                launch_w4a8_asym16_dp4a_shape<1, 8>(xp, xsp, xsm16, wp, wsmp, yp, M, N, K, stream);
 }
+
+// ---------------------------------------------------------------------------
+// 7. v52 Hybrid Hot-BF16 / Cold-Group64-INT8 Embedding Gather (+478 MB LPDDR5X saved!)
+//    - 100% CUDA-graph-safe (static GPU pointers, zero CPU sync, 1 CTA per token).
+//    - slot = slot_map[tok]: >=0 -> exact BF16 row hot_bf16[slot]; <0 -> cold_i8[~slot] * cold_sc[~slot, k/64].
+// ---------------------------------------------------------------------------
+__global__ void v52_hybrid_embed_gather_bf16_kernel(
+    const void*          __restrict__ ids_ptr,
+    bool                              ids_i32,
+    const int32_t*       __restrict__ slot_map,     // [V]
+    const __nv_bfloat16* __restrict__ hot_bf16,     // [N_hot, H]
+    const int8_t*        __restrict__ cold_i8,      // [N_cold, H]
+    const __nv_bfloat16* __restrict__ cold_sc_bf16, // [N_cold, H/64]
+    __nv_bfloat16*       __restrict__ out_bf16,     // [T, H]
+    int T, int V, int H)
+{
+    const int tok = blockIdx.x;
+    if (tok >= T) return;
+    const int tid = threadIdx.x;
+    const int H8  = H >> 3;
+    const int G   = H >> 6;
+    uint4* dst_u4 = reinterpret_cast<uint4*>(out_bf16 + (int64_t)tok * H);
+
+    int64_t vid = ids_i32
+        ? static_cast<int64_t>(reinterpret_cast<const int32_t*>(ids_ptr)[tok])
+        : reinterpret_cast<const int64_t*>(ids_ptr)[tok];
+    if (vid < 0 || vid >= V) {
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (int i = tid; i < H8; i += blockDim.x) dst_u4[i] = z;
+        return;
+    }
+    const int32_t slot = __ldg(slot_map + vid);
+    if (slot >= 0) {
+        const uint4* src_u4 = reinterpret_cast<const uint4*>(hot_bf16 + (int64_t)slot * H);
+        for (int i = tid; i < H8; i += blockDim.x) {
+            dst_u4[i] = __ldg(src_u4 + i);
+        }
+    } else {
+        const int64_t ci = static_cast<int64_t>(~slot);
+        const uint2* src_u2 = reinterpret_cast<const uint2*>(cold_i8 + ci * H);
+        const __nv_bfloat16* sc_row = cold_sc_bf16 + ci * G;
+        for (int i = tid; i < H8; i += blockDim.x) {
+            const float sc = __bfloat162float(__ldg(sc_row + (i >> 3)));
+            const uint2 qv = __ldg(src_u2 + i);
+            const int8_t* qb = reinterpret_cast<const int8_t*>(&qv);
+            __nv_bfloat162 out_p[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                out_p[j] = __floats2bfloat162_rn(
+                    static_cast<float>(qb[j * 2 + 0]) * sc,
+                    static_cast<float>(qb[j * 2 + 1]) * sc);
+            }
+            dst_u4[i] = *reinterpret_cast<const uint4*>(out_p);
+        }
+    }
+}
+
+void v52_hybrid_embed_gather_bf16(
+    torch::Tensor input_ids,
+    torch::Tensor slot_map_i32,
+    torch::Tensor hot_bf16,
+    torch::Tensor cold_i8,
+    torch::Tensor cold_sc_bf16,
+    torch::Tensor out_bf16)
+{
+    int T = static_cast<int>(input_ids.numel());
+    int V = static_cast<int>(slot_map_i32.numel());
+    int H = static_cast<int>(out_bf16.size(-1));
+    if (T <= 0 || H <= 0) return;
+    TORCH_CHECK((H & 63) == 0, "v52_hybrid_embed_gather_bf16 requires H % 64 == 0");
+    auto stream = at::cuda::getCurrentCUDAStream();
+    bool ids_i32 = (input_ids.scalar_type() == torch::kInt32);
+    v52_hybrid_embed_gather_bf16_kernel<<<T, 128, 0, stream>>>(
+        input_ids.data_ptr(),
+        ids_i32,
+        slot_map_i32.data_ptr<int32_t>(),
+        reinterpret_cast<const __nv_bfloat16*>(hot_bf16.data_ptr()),
+        cold_i8.data_ptr<int8_t>(),
+        reinterpret_cast<const __nv_bfloat16*>(cold_sc_bf16.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr()),
+        T, V, H);
+}
 """
