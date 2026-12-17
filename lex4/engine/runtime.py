@@ -474,7 +474,10 @@ class LexiconV4MoELayer:
         self.v3_prefill_fp8 = (os.environ.get("LEX4_V3_PREFILL_FP8", "0") == "1")
         self.v3_prefill_v45 = (os.environ.get("LEX4_V3_PREFILL_V45", "1") != "0")
         self.v3_prefill_red_bf16 = (os.environ.get("LEX4_V3_PREFILL_RED_BF16", "1") != "0")
-        self.v3_v45_min_t = int(os.environ.get("LEX4_V3_V45_MIN_T", "1024"))
+        self.v3_v45_min_t = int(os.environ.get("LEX4_V3_V45_MIN_T", "128"))
+        # Benchmarked on GB10: v45 BM=128 (2 CTAs/SM + empty-warp skip) beats 512-thread BM=256 (1 CTA/SM) by 5%; opt-in only.
+        self.v51_prefill_bm256 = (os.environ.get("LEX4_V51_PREFILL_BM256", "0") == "1")
+        self._n_resident_eff = int(sum(counts_fc1)) if pager is not None else int(self.E)
         # Opt-in Free-Ride Coalesced Top-K for uniform speculative decode graphs (0 = disabled).
         self.freeride_keep_k = int(os.environ.get("LEX4_FREE_RIDE_KEEP_K", "0") or "0")
         self.freeride_max_tail_w = float(os.environ.get("LEX4_FREE_RIDE_MAX_TAIL_W", "1.0") or "1.0")
@@ -486,7 +489,7 @@ class LexiconV4MoELayer:
             self._freeride_protect_explicit = None
         else:
             self._freeride_protect_explicit = {int(tok) for tok in _raw_prot.split(",") if tok.strip()}
-        # Physics-derived split-K lookup table for Trellis v3 decode T=0..64 (zero per-step overhead).
+        # Physics-derived split-K lookup table for Trellis v3 decode T=0..64 (using resident expert count!).
         from ..physics import detect_gpu_spec, plan_decode_split_k
 
         _dev_idx = int(device.index or 0) if device.type == "cuda" else 0
@@ -495,7 +498,7 @@ class LexiconV4MoELayer:
             plan_decode_split_k(
                 _gpu_spec,
                 num_tokens=t,
-                num_experts=self.E,
+                num_experts=max(1, self._n_resident_eff),
                 top_k=self.top_k,
                 hidden_size=self.H,
                 intermediate_size=self.I,
@@ -1031,8 +1034,8 @@ class LexiconV4MoELayer:
                 # T=1 (8 experts) and T=5..16: sk1=2 hits 99.4% DRAM roof (232.6 GB/s on GB10)!
                 sk1 = 1 if (2 <= T <= 4) else (2 if (H >> 7) >= 2 else 1)
                 sk2 = 2 if (self.I >> 7) >= 2 else 1
-            # An expert with c > 8 tokens splits into ceil(c/8) tasks -> upper bound is min(M_tot, E + M_tot // 8)
-            u_max = min(M_tot, self.E + (M_tot // 8))
+            # An expert with c > 8 tokens splits into ceil(c/8) tasks -> upper bound is min(M_tot, E_res + M_tot // 8)
+            u_max = min(M_tot, self._n_resident_eff + (M_tot // 8))
             # Zero-copy reuse of ws._fc_buf for zero-atomic split-K2 FC1 partials [2, M_tot, fc1_n]
             fc1_parts = ws._fc_buf[:2 * M_tot * self.fc1_n].view(2, M_tot, self.fc1_n)
             dec_gemm = (
@@ -1133,7 +1136,15 @@ class LexiconV4MoELayer:
             and output.dtype == torch.bfloat16
             and output.is_contiguous()
         )
-        if use_v45_fp8:
+        use_v51_fp8_256 = (
+            use_v45_fp8
+            and self.v51_prefill_bm256
+            and T >= 1024
+            and hasattr(self.ext, "v51_trellis_v3_fp8_mma_256_forward")
+        )
+        if use_v51_fp8_256:
+            bm_s, bm_l, thr = 128, 256, 128
+        elif use_v45_fp8:
             bm_s, bm_l, thr = 128, 128, 128
         elif T <= 128:
             bm_s, bm_l, thr = 16, 16, 16
@@ -1265,13 +1276,21 @@ class LexiconV4MoELayer:
                 cnt = self.counts_fc1[tid]
                 if cnt == 0:
                     continue
-                gx_s = min(M_tot, cnt + (M_tot + 127) // 128)
+                gx_s = min(M_tot, cnt) if use_v51_fp8_256 else min(M_tot, cnt + (M_tot + 127) // 128)
                 self.ext.v45_trellis_v3_fp8_mma_forward(
                     x_fp8, x_sc, self.fc1_p0[tid], self.fc1_sc[tid], self.g_lut_u8,
                     ws.fc1_te[2 * tid], ws.fc1_tm0[2 * tid], ws.fc1_tml[2 * tid],
                     ws.fc1_ntasks[2 * tid:2 * tid + 1], st_i32, sw, fc1_out,
                     tid, self.fc1_n, H, gx_s, self.g_scale, True, False, False,
                 )
+                if use_v51_fp8_256:
+                    gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + 255) // 256, ws.cap)
+                    self.ext.v51_trellis_v3_fp8_mma_256_forward(
+                        x_fp8, x_sc, self.fc1_p0[tid], self.fc1_sc[tid], self.g_lut_u8,
+                        ws.fc1_te[2 * tid + 1], ws.fc1_tm0[2 * tid + 1], ws.fc1_tml[2 * tid + 1],
+                        ws.fc1_ntasks[2 * tid + 1:2 * tid + 2], st_i32, sw, fc1_out,
+                        tid, self.fc1_n, H, gx_l, self.g_scale, True, False, False,
+                    )
         else:
             n_fp8_tiers = 7 if is_trellis_v3 else 5
             trellis_fp8_fn = v44_trellis_v3_fp8_mma_grouped_moe if is_trellis_v3 else v42_trellis_mma_grouped_moe
@@ -1330,13 +1349,21 @@ class LexiconV4MoELayer:
                 cnt = self.counts_fc2[tid]
                 if cnt == 0:
                     continue
-                gx_s = min(M_tot, cnt + (M_tot + 127) // 128)
+                gx_s = min(M_tot, cnt) if use_v51_fp8_256 else min(M_tot, cnt + (M_tot + 127) // 128)
                 self.ext.v45_trellis_v3_fp8_mma_forward(
                     m_fp8, m_sc, self.fc2_p0[tid], self.fc2_sc[tid], self.g_lut_u8,
                     ws.fc2_te[2 * tid], ws.fc2_tm0[2 * tid], ws.fc2_tml[2 * tid],
                     ws.fc2_ntasks[2 * tid:2 * tid + 1], st_i32, sw, output,
                     tid, H, self.I, gx_s, self.g_scale, False, True, True,
                 )
+                if use_v51_fp8_256:
+                    gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + 255) // 256, ws.cap)
+                    self.ext.v51_trellis_v3_fp8_mma_256_forward(
+                        m_fp8, m_sc, self.fc2_p0[tid], self.fc2_sc[tid], self.g_lut_u8,
+                        ws.fc2_te[2 * tid + 1], ws.fc2_tm0[2 * tid + 1], ws.fc2_tml[2 * tid + 1],
+                        ws.fc2_ntasks[2 * tid + 1:2 * tid + 2], st_i32, sw, output,
+                        tid, H, self.I, gx_l, self.g_scale, False, True, True,
+                    )
             return output
 
         fc2_out = ws.fc2_out[:M_tot]
@@ -1345,13 +1372,21 @@ class LexiconV4MoELayer:
                 cnt = self.counts_fc2[tid]
                 if cnt == 0:
                     continue
-                gx_s = min(M_tot, cnt + (M_tot + 127) // 128)
+                gx_s = min(M_tot, cnt) if use_v51_fp8_256 else min(M_tot, cnt + (M_tot + 127) // 128)
                 self.ext.v45_trellis_v3_fp8_mma_forward(
                     m_fp8, m_sc, self.fc2_p0[tid], self.fc2_sc[tid], self.g_lut_u8,
                     ws.fc2_te[2 * tid], ws.fc2_tm0[2 * tid], ws.fc2_tml[2 * tid],
                     ws.fc2_ntasks[2 * tid:2 * tid + 1], st_i32, sw, fc2_out,
                     tid, H, self.I, gx_s, self.g_scale, False, True, False,
                 )
+                if use_v51_fp8_256:
+                    gx_l = min(min(M_tot // (thr + 1) + 1, cnt) + (M_tot + 255) // 256, ws.cap)
+                    self.ext.v51_trellis_v3_fp8_mma_256_forward(
+                        m_fp8, m_sc, self.fc2_p0[tid], self.fc2_sc[tid], self.g_lut_u8,
+                        ws.fc2_te[2 * tid + 1], ws.fc2_tm0[2 * tid + 1], ws.fc2_tml[2 * tid + 1],
+                        ws.fc2_ntasks[2 * tid + 1:2 * tid + 2], st_i32, sw, fc2_out,
+                        tid, H, self.I, gx_l, self.g_scale, False, True, False,
+                    )
         else:
             for tid in range(n_fp8_tiers):
                 cnt = self.counts_fc2[tid]

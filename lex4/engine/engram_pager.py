@@ -41,6 +41,8 @@ from ._env import env_get
 
 _ENGRAM_HOOKED = False
 _ENGRAM_EXT_BOX: list[Any] = [None]
+ENGRAM_L01_ACTIVE = threading.Event()
+_ENGRAM_STORES_BY_LAYER: dict[int, "DiskEngramStore"] = {}
 
 
 def _get_engram_ext():
@@ -349,11 +351,39 @@ class DiskEngramStore:
                 self.cache.misses += n_miss
                 self.cache.hits += max(0, n_valid - n_miss)
                 self.bytes_read += n_miss * self.row_bytes
-                self._maybe_fadvise_async(n_miss)
+                # C++ v50_engram_lookup_and_pread (mma_v29) performs off-path per-row range
+                # posix_fadvise(DONTNEED), eliminating 50 ms whole-file XArray lock spikes!
+                if not hasattr(ext, "v51_engram_warm_cache"):
+                    self._maybe_fadvise_async(n_miss)
                 return n_miss
         safe = np.where((row_ids_flat >= 0) & (row_ids_flat < self.num_embeddings), row_ids_flat, -1)
         with self._lock:
             return self.cache.lookup_and_fill(safe, out_u8, self._fetch_rows)
+
+    def warm_cache(self, row_ids_flat: np.ndarray) -> int:
+        """Warm 2-way set-associative RAM cache off-path (zero output staging, 0.0000 KL)."""
+        ext = _get_engram_ext()
+        if ext is None or not hasattr(ext, "v51_engram_warm_cache"):
+            return 0
+        rids_c = np.ascontiguousarray(row_ids_flat, dtype=np.int64)
+        if rids_c.size == 0:
+            return 0
+        rids_t = torch.from_numpy(rids_c)
+        with self._lock:
+            n_miss = int(
+                ext.v51_engram_warm_cache(
+                    self.fd,
+                    self.num_embeddings,
+                    rids_t,
+                    self.cache.tags_t,
+                    self.cache.data_t,
+                    self.cache.victim_t,
+                    self.row_bytes,
+                    self.io_qd,
+                )
+            )
+            self.bytes_read += n_miss * self.row_bytes
+            return n_miss
 
 
 def _find_engram_disk_dir() -> Path | None:
@@ -589,6 +619,7 @@ def install_engram_disk_hook() -> bool:
         hash_np: np.ndarray,
         pin_np: np.ndarray,
         record_timing: bool = False,
+        is_l01: bool = False,
     ) -> tuple[int, int, float, float]:
         # Synchronize ONLY on the background thread (ZERO main-thread / Stream-0 stalls!).
         t0 = time.perf_counter() if record_timing else 0.0
@@ -596,7 +627,14 @@ def install_engram_disk_hook() -> bool:
         t1 = time.perf_counter() if record_timing else 0.0
         n_dead = int(np.count_nonzero(hash_np[:, 0] < 0)) if record_timing else 0
         flat_i64 = np.asarray(hash_np, dtype=np.int64).reshape(-1)
-        n_miss = store.fetch_packed(flat_i64, pin_np)
+        if is_l01:
+            ENGRAM_L01_ACTIVE.set()
+            try:
+                n_miss = store.fetch_packed(flat_i64, pin_np)
+            finally:
+                ENGRAM_L01_ACTIVE.clear()
+        else:
+            n_miss = store.fetch_packed(flat_i64, pin_np)
         t2 = time.perf_counter() if record_timing else 0.0
         return n_miss, n_dead, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
 
@@ -636,8 +674,9 @@ def install_engram_disk_hook() -> bool:
         with torch.cuda.stream(pf_stream):
             h_pin.copy_(h_src, non_blocking=True)
             h_ev.record(pf_stream)
+        is_l01 = int(getattr(self, "_lex4_engram_layer_id", -1)) == 1
         fut = _bg_pool.submit(
-            _bg_nvme_fetch_async, h_ev, emb.store, h_np, pin_np, _engram_timing_on and T <= 64
+            _bg_nvme_fetch_async, h_ev, emb.store, h_np, pin_np, _engram_timing_on and T <= 64, is_l01
         )
         self._lex4_engram_pending = (fut, T, pin_u8, dev_u8, rows)
 

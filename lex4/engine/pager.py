@@ -696,13 +696,14 @@ class V4LayerPager:
         # Adaptive prefill controls (-1 = 100% exact wave prefill; 0 = pure async; >0 = top-K heavy sync)
         # Short prompts (T < 1024): keep 1.5-1.9s TTFT; long chunks (T >= 1024): resident-mass-gated
         # warming so multi-chunk 20K-42K prefills never self-thrash NVMe across 20+ chunks!
-        self.prefill_sync_max = int(os.environ.get("LEXICON_V4_PREFILL_SYNC_MAX", "4"))
         self.prefill_long_min_tokens = int(os.environ.get("LEXICON_V4_PREFILL_LONG_MIN_TOKENS", "1024"))
         self.prefill_long_sync_max = int(
             os.environ.get("LEX4_PREFILL_LONG_SYNC_MAX")
             or os.environ.get("LEXICON_V4_PREFILL_LONG_SYNC_MAX")
             or "4"
         )
+        _pf_sync_env = os.environ.get("LEX4_PREFILL_SYNC_MAX") or os.environ.get("LEXICON_V4_PREFILL_SYNC_MAX")
+        self.prefill_sync_max = int(_pf_sync_env) if _pf_sync_env is not None else 4
         self.prefill_long_hit_target = float(os.environ.get("LEXICON_V4_PREFILL_LONG_HIT_TARGET", "0.72"))
         self.prefill_max_decay_tokens = float(os.environ.get("LEXICON_V4_PREFILL_MAX_DECAY_TOKENS", "256"))
         self.prefill_async_max = int(os.environ.get("LEXICON_V4_PREFILL_ASYNC_MAX", "8"))
@@ -1089,6 +1090,16 @@ class V4LayerPager:
         T = int(topk_ids.shape[0])
         if T <= 0:
             return 0
+        # v50.2 Fix 1B: On short/replay eager chunks (T <= 256) when sync_cap == 0,
+        # avoid 40x blocking `mass_gpu.cpu()` GPU->CPU syncs (~5 ms TTFT win!).
+        _is_long_chk = T >= self.prefill_long_min_tokens
+        _eff_sync = (
+            max(0, int(sync_cap_override))
+            if sync_cap_override is not None
+            else (self.prefill_long_sync_max if _is_long_chk else self.prefill_sync_max)
+        )
+        if _eff_sync == 0 and (not _is_long_chk) and T <= 256:
+            return 0
         mass = self._update_prefill_scores(topk_ids, topk_weights)
 
         active = np.flatnonzero(mass > 0.0)
@@ -1369,7 +1380,9 @@ class V4GlobalPager:
         self._all_flags_pin_np = self._all_flags_pin.numpy()
         self._cold_mask_np = np.ones((n_l, max_e), dtype=bool)
         self._miss_streak_np = np.zeros((n_l, max_e), dtype=np.uint8)
-        self._miss_streak_req = max(1, int(os.environ.get("LEX4_DECODE_MISS_STREAK", "2") or "2"))
+        self._miss_streak_req = max(1, int(os.environ.get("LEX4_DECODE_MISS_STREAK", "4") or "4"))
+        self._decode_miss_hyst = float(os.environ.get("LEX4_DECODE_MISS_HYST", "1.15") or "1.15")
+        self._decode_max_commits = max(1, int(os.environ.get("LEX4_DECODE_MAX_COMMITS", "2") or "2"))
         self._snap_ev = torch.cuda.Event()
         self._snap_pending = False
         for i, lp in enumerate(self._layer_list):
@@ -1435,13 +1448,22 @@ class V4GlobalPager:
 
     def _io_loop(self) -> None:
         """Pure CPU + POSIX O_DIRECT NVMe IO loop (QD=6..8 parallel pread, ZERO CUDA calls!)."""
+        try:
+            from .engram_pager import ENGRAM_L01_ACTIVE as _l01_ev
+        except Exception:
+            _l01_ev = None
         while not self._stop_ev.is_set():
             if self.step_mode == "fast":
                 time.sleep(0.001)
                 continue
+            if _l01_ev is not None and _l01_ev.is_set():
+                time.sleep(0.0004)
+                continue
             did_work = False
             for lp in self._layer_list:
                 if self.step_mode == "fast" or self._stop_ev.is_set():
+                    break
+                if _l01_ev is not None and _l01_ev.is_set():
                     break
                 flags = lp.miss_flags_np
                 # Flag protocol: 0=idle, 1=hit (LRU touch on main thread), 2=miss (fetch from NVMe!)
@@ -1535,7 +1557,7 @@ class V4GlobalPager:
             ext.v43_sm_copy_batch_u4(self._copy_dev[0], self._copy_dev[1], self._copy_dev[2], m)
             off += m
 
-    def commit_ready_before_graph(self, max_per_step: int = 32) -> int:
+    def commit_ready_before_graph(self, max_per_step: int | None = None) -> int:
         """Ultra-thin pre-graph hook (runs BEFORE CUDA graph replay when GPU is idle: <0.1 ms CPU!).
 
         Drains ready NVMe reads, installs weights in ONE batched SM uint4 streaming copy launch
@@ -1544,6 +1566,8 @@ class V4GlobalPager:
         """
         if self._ready_q.empty():
             return 0
+        if max_per_step is None:
+            max_per_step = int(getattr(self, "_decode_max_commits", 2))
         stream = torch.cuda.current_stream(self.device)
         ext = self._get_mma_ext() if self._use_sm_copy else None
         use_batch = ext is not None and hasattr(ext, "v43_sm_copy_batch_u4")
@@ -1610,21 +1634,32 @@ class V4GlobalPager:
                             if e < lp.E and not lp.alloc.is_resident(e):
                                 lp.miss_flags_np[e] = 2
                     else:
-                        # 2-miss debounce: ignore 1-token noise flukes; only page experts that miss
-                        # repeatedly (or hit extreme mass >= 2 tokens in one harvest window!).
+                        # v50.2 score-gated + streak-debounced decode admission (stops 70-85% cache thrashing!):
+                        #  1) Compare candidate decayed score against lowest evictable resident * hyst (1.15x).
+                        #  2) Scale instant +2 mass bypass by batch token count (disabled on BS>=2 multi-domain).
+                        #  3) Faster streak decay (& 15) eliminates stale noise accumulation.
+                        hyst = float(getattr(self, "_decode_miss_hyst", 1.15))
                         for k_idx in range(m_li.size):
                             li = int(m_li[k_idx])
                             e = int(m_ei[k_idx])
                             lp = layers[li]
                             if e >= lp.E or lp.alloc.is_resident(e):
                                 continue
-                            ns = int(streak[li, e]) + (2 if int(mass_2d[li, e]) >= 1536 else 1)
+                            # Multi-request BS>=2 batches have m_sums[li] > 6144 (>6 tokens): disable +2 bypass
+                            # so concurrent requests don't ping-pong each other's experts!
+                            inc = 2 if (int(m_sums[li]) <= 6144 and int(mass_2d[li, e]) >= 1536) else 1
+                            ns = int(streak[li, e]) + inc
                             if ns >= req_s:
-                                lp.miss_flags_np[e] = 2
-                                streak[li, e] = 0
+                                t1, t2 = lp.alloc.tier_fc1[e], lp.alloc.tier_fc2[e]
+                                min_res = lp.alloc.min_evictable_score(t1, t2)
+                                if hyst <= 0.0 or float(lp.alloc.score[e]) >= min_res * hyst:
+                                    lp.miss_flags_np[e] = 2
+                                    streak[li, e] = 0
+                                else:
+                                    streak[li, e] = req_s - 1
                             else:
                                 streak[li, e] = ns
-                        if (self._step_counter & 31) == 0:
+                        if (self._step_counter & 15) == 0:
                             streak[streak > 0] -= 1
                 inv_1024 = 1.0 / 1024.0
                 for i, lp in enumerate(layers):

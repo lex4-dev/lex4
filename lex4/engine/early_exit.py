@@ -123,6 +123,14 @@ def _update_alive_mask(
         or int(ib.num_draft_tokens) <= 0
         or num_tokens_padded > 64
     ):
+        # v50.2 Fix 1C: on PIECEWISE padded short prefill (e.g., T=30 padded to 32),
+        # mask dummy trailing rows [T..63] to 0 so MoE & DiskEngram skip wasted padding!
+        if ib is not None and num_tokens_padded <= 64:
+            t_real = int(getattr(ib, "num_tokens", 0) or 0)
+            if 0 < t_real < num_tokens_padded:
+                am[:t_real].fill_(1)
+                am[t_real:64].zero_()
+                return
         am[:64].fill_(1)
         return
 
@@ -148,7 +156,25 @@ def _update_alive_mask(
         if mode == "step"
         else _EE_STATE["req_cum_p"][idx, :d]
     )
-    surv = (~valid) | (metric >= tau)
+    if _EE_STATE.get("marginal_on", False) and B >= 2:
+        # v50.2 GPU-only zero-sync B-aware marginal-utility optimizer (mirrors adaptive_verification):
+        # Maximizes (B + sum_{kept} cum_p) / (T_base[B] + m * c_row[B]) across all B*d slots (~5 us GPU!).
+        t_base = float(_EE_STATE["tbase_b2"]) if B == 2 else float(_EE_STATE["tbase_b2"]) * (0.65 + 0.35 * B)
+        c_row = float(_EE_STATE["crow_b2"])
+        n_s = B * d
+        # Invalid/warmup requests get sentinel 2.0 so they always sort ahead and survive.
+        eff = torch.where(valid, metric, torch.full_like(metric, 2.0)).reshape(n_s)
+        s_vals, order = torch.sort(eff, descending=True)
+        z0 = torch.zeros((1,), dtype=s_vals.dtype, device=s_vals.device)
+        csum = torch.cat([z0, torch.cumsum(s_vals.clamp(max=1.0), dim=0)])
+        m_grid = torch.arange(n_s + 1, dtype=s_vals.dtype, device=s_vals.device)
+        rates = (float(B) + csum) / (t_base + m_grid * c_row)
+        m_star = torch.argmax(rates)
+        rank = torch.empty((n_s,), dtype=torch.int64, device=s_vals.device)
+        rank[order] = torch.arange(n_s, dtype=torch.int64, device=s_vals.device)
+        surv = (~valid) | (rank < m_star).view(B, d)
+    else:
+        surv = (~valid) | (metric >= tau)
     # Enforce monotone prefix invariant so killed slots are strictly a contiguous suffix.
     surv = torch.cumprod(surv.to(torch.int32), dim=-1).bool()
     if min_drafts > 0:
@@ -178,6 +204,9 @@ def install_hooks(plugin_state: dict[str, Any]) -> None:
     _EE_STATE["min_drafts"] = min_drafts
     _EE_STATE["max_t"] = max_t
     _EE_STATE["log_path"] = log_path
+    _EE_STATE["marginal_on"] = os.environ.get("LEX4_EARLY_EXIT_MARGINAL", "0") == "1"
+    _EE_STATE["tbase_b2"] = float(os.environ.get("LEX4_EE_TBASE_B2", "85.0") or "85.0")
+    _EE_STATE["crow_b2"] = float(os.environ.get("LEX4_EE_CROW_B2", "8.7") or "8.7")
 
     try:
         from vllm.config import CUDAGraphMode

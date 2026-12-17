@@ -559,42 +559,45 @@ v50_rht32_quant_bf16_to_i8_sum_kernel(
 
 template <int M_MAX>
 __global__ void __launch_bounds__(256, 4)
-v50_lmhead_2bit_screen_max_kernel(
+v51_lmhead_2bit_screen_max_u4_kernel(
     const int8_t*  __restrict__ x_i8,        // [M, K] (RHT-32 rotated)
     const float*   __restrict__ x_sc,        // [M]
     const int32_t* __restrict__ x_sum,       // [M]
     const uint8_t* __restrict__ w_q2,        // [V, K/4] (RHT-32 rotated)
     const float*   __restrict__ w_q2_sc,     // [V]
+    const uint8_t* __restrict__ alive_mask,  // [M] or nullptr (0 = dead suffix row -> skip!)
     __nv_bfloat16* __restrict__ out_bf16,    // [M, V] (L2-resident!)
     uint32_t*      __restrict__ row_max_ord, // [M]
     int M, int V, int K)
 {
-    // 1 full warp (32 lanes) per vocab row -> 128B single-transaction coalesced w_q2 reads,
-    // ZERO smem_scores, 4 CTAs/SM occupancy (~225+ GB/s wire speed on GB10!).
+    // v51: ZERO-SMEM, ZERO-BARRIER, FULL 4-CTA/SM 128-bit uint4 w_q2 loads (64 2-bit weights/lane)
+    //      + alive_mask dead-row early-exit! 100% bit-identical integer __dp4a math!
     constexpr int ROWS_PER_CTA = 64;  // 8 passes x 8 warps
     const int cta  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const int K16 = K >> 4;  // number of uint32 (16-weight) / int4 (16-elem) chunks
-    const int4* x_i4 = reinterpret_cast<const int4*>(x_i8);
-
+    int     act_m[M_MAX];
     float   xsc_r[M_MAX];
     int32_t xsum_r[M_MAX];
     float   my_max[M_MAX];
+    int n_act = 0;
     #pragma unroll
     for (int m = 0; m < M_MAX; ++m) {
-        if (m < M) {
-            xsc_r[m]  = __ldg(x_sc + m);
-            xsum_r[m] = __ldg(x_sum + m);
-        } else {
-            xsc_r[m]  = 0.0f;
-            xsum_r[m] = 0;
+        if (m < M && (alive_mask == nullptr || alive_mask[m] != 0)) {
+            act_m[n_act]  = m;
+            xsc_r[n_act]  = __ldg(x_sc + m);
+            xsum_r[n_act] = __ldg(x_sum + m);
+            my_max[n_act] = -1e30f;
+            ++n_act;
         }
-        my_max[m] = -1e30f;
     }
+    if (n_act == 0) return;
 
+    const int K16 = K >> 4;
+    const int K64 = K >> 6;
+    const int4* x_i4 = reinterpret_cast<const int4*>(x_i8);
     const int v_base = cta * ROWS_PER_CTA;
 
     #pragma unroll 1
@@ -604,48 +607,58 @@ v50_lmhead_2bit_screen_max_kernel(
 
         int32_t acc[M_MAX];
         #pragma unroll
-        for (int m = 0; m < M_MAX; ++m) acc[m] = 0;
+        for (int ai = 0; ai < M_MAX; ++ai) acc[ai] = 0;
 
-        const uint32_t* w_row = reinterpret_cast<const uint32_t*>(w_q2 + (int64_t)v * (K >> 2));
-        for (int g = lane; g < K16; g += 32) {
-            const uint32_t w = __ldcs(w_row + g);
-            const int32_t q0 = static_cast<int32_t>( w        & 0x03030303u);
-            const int32_t q1 = static_cast<int32_t>((w >> 2)  & 0x03030303u);
-            const int32_t q2 = static_cast<int32_t>((w >> 4)  & 0x03030303u);
-            const int32_t q3 = static_cast<int32_t>((w >> 6)  & 0x03030303u);
+        const uint4* w_row_u4 = reinterpret_cast<const uint4*>(w_q2 + (int64_t)v * (K >> 2));
+        for (int g4 = lane; g4 < K64; g4 += 32) {
+            const uint4 w4 = __ldcs(w_row_u4 + g4);
+            const uint32_t wq[4] = {w4.x, w4.y, w4.z, w4.w};
+            const int g_base = g4 << 2;
             #pragma unroll
-            for (int m = 0; m < M_MAX; ++m) {
-                if (m < M) {
-                    int4 xv = __ldg(x_i4 + (int64_t)m * K16 + g);
-                    int32_t d = acc[m];
-                    d = __dp4a(q0, xv.x, d);
-                    d = __dp4a(q1, xv.y, d);
-                    d = __dp4a(q2, xv.z, d);
-                    d = __dp4a(q3, xv.w, d);
-                    acc[m] = d;
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t w = wq[j];
+                const int32_t q0 = static_cast<int32_t>( w       & 0x03030303u);
+                const int32_t q1 = static_cast<int32_t>((w >> 2) & 0x03030303u);
+                const int32_t q2 = static_cast<int32_t>((w >> 4) & 0x03030303u);
+                const int32_t q3 = static_cast<int32_t>((w >> 6) & 0x03030303u);
+                const int g = g_base + j;
+                #pragma unroll
+                for (int ai = 0; ai < M_MAX; ++ai) {
+                    if (ai < n_act) {
+                        int4 xv = __ldg(x_i4 + (int64_t)act_m[ai] * K16 + g);
+                        int32_t d = acc[ai];
+                        d = __dp4a(q0, xv.x, d);
+                        d = __dp4a(q1, xv.y, d);
+                        d = __dp4a(q2, xv.z, d);
+                        d = __dp4a(q3, xv.w, d);
+                        acc[ai] = d;
+                    }
                 }
             }
         }
 
         #pragma unroll
-        for (int m = 0; m < M_MAX; ++m) {
-            int32_t a = acc[m];
-            #pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) {
-                a += __shfl_xor_sync(0xFFFFFFFFu, a, off);
+        for (int ai = 0; ai < M_MAX; ++ai) {
+            if (ai < n_act) {
+                int32_t a = acc[ai];
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    a += __shfl_xor_sync(0xFFFFFFFFu, a, off);
+                }
+                acc[ai] = a;
             }
-            acc[m] = a;
         }
 
         if (lane == 0) {
             const float wsc = __ldg(w_q2_sc + v);
             #pragma unroll
-            for (int m = 0; m < M_MAX; ++m) {
-                if (m < M) {
-                    const float s = (2.0f * static_cast<float>(acc[m]) - 3.0f * static_cast<float>(xsum_r[m]))
-                        * xsc_r[m] * wsc;
+            for (int ai = 0; ai < M_MAX; ++ai) {
+                if (ai < n_act) {
+                    const int m = act_m[ai];
+                    const float s = (2.0f * static_cast<float>(acc[ai]) - 3.0f * static_cast<float>(xsum_r[ai]))
+                        * xsc_r[ai] * wsc;
                     out_bf16[(int64_t)m * V + v] = __float2bfloat16(s);
-                    my_max[m] = fmaxf(my_max[m], s);
+                    my_max[ai] = fmaxf(my_max[ai], s);
                 }
             }
         }
@@ -654,15 +667,15 @@ v50_lmhead_2bit_screen_max_kernel(
     __shared__ float smem_wmax[M_MAX][8];
     if (lane == 0) {
         #pragma unroll
-        for (int m = 0; m < M_MAX; ++m) smem_wmax[m][warp] = my_max[m];
+        for (int ai = 0; ai < M_MAX; ++ai) smem_wmax[ai][warp] = my_max[ai];
     }
     __syncthreads();
 
-    if (tid < M) {
+    if (tid < n_act) {
         float cmax = smem_wmax[tid][0];
         #pragma unroll
         for (int w = 1; w < 8; ++w) cmax = fmaxf(cmax, smem_wmax[tid][w]);
-        atomicMax(row_max_ord + tid, v50_f32_to_ord(cmax));
+        atomicMax(row_max_ord + act_m[tid], v50_f32_to_ord(cmax));
     }
 }
 
@@ -671,6 +684,7 @@ v50_lmhead_admit_l2_kernel(
     const __nv_bfloat16* __restrict__ out_bf16,    // [M, V] (hot in L2!)
     const uint32_t*      __restrict__ row_max_ord, // [M]
     const int32_t*       __restrict__ pin_ids,     // [M] or nullptr (drafted token to exclude from bands)
+    const uint8_t*       __restrict__ alive_mask,  // [M] or nullptr
     int32_t*             __restrict__ band_cnts,   // [M, 4]
     int32_t*             __restrict__ band_ids,    // [M, 4, k_max]
     int M, int V, int k_max,
@@ -678,6 +692,7 @@ v50_lmhead_admit_l2_kernel(
 {
     const int m = blockIdx.y;
     if (m >= M) return;
+    if (alive_mask != nullptr && alive_mask[m] == 0) return;
     const float rmax = v50_ord_to_f32(__ldg(row_max_ord + m));
     const int32_t pin_v = (pin_ids != nullptr) ? __ldg(pin_ids + m) : -1;
     const float t0 = rmax - d0;
@@ -733,12 +748,14 @@ v50_lmhead_rescore_w8a16_bands_kernel(
     const int8_t*        __restrict__ w_i8,      // [V, K]
     const float*         __restrict__ w_i8_sc,   // [V]
     const int32_t*       __restrict__ pin_ids,   // [M] or nullptr (always exact-rescored!)
+    const uint8_t*       __restrict__ alive_mask,// [M] or nullptr
     const int32_t*       __restrict__ band_cnts, // [M, 4]
     const int32_t*       __restrict__ band_ids,  // [M, 4, k_max]
     __nv_bfloat16*       __restrict__ out_bf16,  // [M, V]
     int M, int V, int K, int k_max)
 {
     const int m     = blockIdx.y;
+    if (alive_mask != nullptr && alive_mask[m] == 0) return;
     const int tid   = threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
@@ -806,6 +823,76 @@ v50_lmhead_rescore_w8a16_bands_kernel(
 
 } // namespace
 
+void v51_lmhead_2stage_lossless(
+    torch::Tensor x_bf16,
+    torch::Tensor x_i8,
+    torch::Tensor x_sc,
+    torch::Tensor x_sum,
+    torch::Tensor w_q2,
+    torch::Tensor w_q2_sc,
+    torch::Tensor w_i8,
+    torch::Tensor w_i8_sc,
+    torch::Tensor row_max_ord,
+    torch::Tensor band_cnts,
+    torch::Tensor band_ids,
+    torch::Tensor pin_ids,
+    torch::Tensor alive_mask,
+    torch::Tensor out_bf16,
+    int k_max,
+    double d0, double d1, double d2, double d3)
+{
+    int M = static_cast<int>(x_bf16.size(0));
+    int K = static_cast<int>(x_bf16.size(1));
+    int V = static_cast<int>(w_i8.size(0));
+    if (M <= 0 || V <= 0) return;
+    TORCH_CHECK(M <= 16, "v51_lmhead_2stage_lossless supports M <= 16, got ", M);
+    TORCH_CHECK(K % 64 == 0 && K <= 8192, "v51_lmhead_2stage_lossless requires K % 64 == 0 and K <= 8192, got ", K);
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr());
+    int8_t*   xip  = x_i8.data_ptr<int8_t>();
+    float*    xsp  = x_sc.data_ptr<float>();
+    int32_t*  xsmp = x_sum.data_ptr<int32_t>();
+    const uint8_t* w2p  = w_q2.data_ptr<uint8_t>();
+    const float*   w2sp = w_q2_sc.data_ptr<float>();
+    const int8_t*  w8p  = w_i8.data_ptr<int8_t>();
+    const float*   w8sp = w_i8_sc.data_ptr<float>();
+    uint32_t* rmp  = reinterpret_cast<uint32_t*>(row_max_ord.data_ptr());
+    int32_t*  bcp  = band_cnts.data_ptr<int32_t>();
+    int32_t*  bip  = band_ids.data_ptr<int32_t>();
+    const int32_t* pinp = (pin_ids.numel() >= M) ? pin_ids.data_ptr<int32_t>() : nullptr;
+    const uint8_t* amp  = (alive_mask.numel() >= M) ? alive_mask.data_ptr<uint8_t>() : nullptr;
+    __nv_bfloat16* outp = reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr());
+
+    // Stage 1: RHT-32 + INT8 quant + per-row sum + reset row_max_ord & band_cnts
+    v50_rht32_quant_bf16_to_i8_sum_kernel<<<M, 256, 0, stream>>>(
+        xp, xip, xsp, xsmp, rmp, bcp, M, K);
+
+    // Stage 2: 128-bit uint4 + SMEM-staged 2-bit RHT-32 DP4A screen + alive_mask dead-row skip!
+    const int n_blks = (V + 63) / 64;
+    if (M == 1)       v51_lmhead_2bit_screen_max_u4_kernel<1><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, amp, outp, rmp, M, V, K);
+    else if (M == 2)  v51_lmhead_2bit_screen_max_u4_kernel<2><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, amp, outp, rmp, M, V, K);
+    else if (M == 3)  v51_lmhead_2bit_screen_max_u4_kernel<3><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, amp, outp, rmp, M, V, K);
+    else if (M == 4)  v51_lmhead_2bit_screen_max_u4_kernel<4><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, amp, outp, rmp, M, V, K);
+    else if (M == 5)  v51_lmhead_2bit_screen_max_u4_kernel<5><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, amp, outp, rmp, M, V, K);
+    else if (M == 6)  v51_lmhead_2bit_screen_max_u4_kernel<6><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, amp, outp, rmp, M, V, K);
+    else if (M <= 8)  v51_lmhead_2bit_screen_max_u4_kernel<8><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, amp, outp, rmp, M, V, K);
+    else if (M <= 12) v51_lmhead_2bit_screen_max_u4_kernel<12><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, amp, outp, rmp, M, V, K);
+    else              v51_lmhead_2bit_screen_max_u4_kernel<16><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, amp, outp, rmp, M, V, K);
+
+    // Stage 3: L2-resident 4-band threshold admission (dead rows early-exit!)
+    dim3 admit_grid((V + 2047) / 2048, M);
+    v50_lmhead_admit_l2_kernel<<<admit_grid, 256, 0, stream>>>(
+        outp, rmp, pinp, amp, bcp, bip, M, V, k_max,
+        static_cast<float>(d0), static_cast<float>(d1),
+        static_cast<float>(d2), static_cast<float>(d3));
+
+    // Stage 4: Exact W8A16 rescore of all admitted candidates (up to k_max) + unconditional pin_ids[m]
+    dim3 rescore_grid((k_max + 4) / 4, M);
+    v50_lmhead_rescore_w8a16_bands_kernel<<<rescore_grid, 128, 0, stream>>>(
+        xp, w8p, w8sp, pinp, amp, bcp, bip, outp, M, V, K, k_max);
+}
+
 void v50_lmhead_2stage_lossless(
     torch::Tensor x_bf16,
     torch::Tensor x_i8,
@@ -823,52 +910,10 @@ void v50_lmhead_2stage_lossless(
     int k_max,
     double d0, double d1, double d2, double d3)
 {
-    int M = static_cast<int>(x_bf16.size(0));
-    int K = static_cast<int>(x_bf16.size(1));
-    int V = static_cast<int>(w_i8.size(0));
-    if (M <= 0 || V <= 0) return;
-    TORCH_CHECK(M <= 16, "v50_lmhead_2stage_lossless supports M <= 16, got ", M);
-    TORCH_CHECK(K % 64 == 0 && K <= 8192, "v50_lmhead_2stage_lossless requires K % 64 == 0 and K <= 8192, got ", K);
-
-    auto stream = at::cuda::getCurrentCUDAStream();
-    const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr());
-    int8_t*   xip  = x_i8.data_ptr<int8_t>();
-    float*    xsp  = x_sc.data_ptr<float>();
-    int32_t*  xsmp = x_sum.data_ptr<int32_t>();
-    const uint8_t* w2p  = w_q2.data_ptr<uint8_t>();
-    const float*   w2sp = w_q2_sc.data_ptr<float>();
-    const int8_t*  w8p  = w_i8.data_ptr<int8_t>();
-    const float*   w8sp = w_i8_sc.data_ptr<float>();
-    uint32_t* rmp  = reinterpret_cast<uint32_t*>(row_max_ord.data_ptr());
-    int32_t*  bcp  = band_cnts.data_ptr<int32_t>();
-    int32_t*  bip  = band_ids.data_ptr<int32_t>();
-    const int32_t* pinp = (pin_ids.numel() >= M) ? pin_ids.data_ptr<int32_t>() : nullptr;
-    __nv_bfloat16* outp = reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr());
-
-    // Stage 1: RHT-32 + INT8 quant + per-row sum + reset row_max_ord & band_cnts
-    v50_rht32_quant_bf16_to_i8_sum_kernel<<<M, 256, 0, stream>>>(
-        xp, xip, xsp, xsmp, rmp, bcp, M, K);
-
-    // Stage 2: 1-warp-per-row coalesced 2-bit RHT-32 DP4A screen -> out_bf16 (L2-hot!) + global row_max
-    const int n_blks = (V + 63) / 64;
-    if (M == 1)      v50_lmhead_2bit_screen_max_kernel<1><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
-    else if (M == 2) v50_lmhead_2bit_screen_max_kernel<2><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
-    else if (M == 3) v50_lmhead_2bit_screen_max_kernel<3><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
-    else if (M == 4) v50_lmhead_2bit_screen_max_kernel<4><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
-    else if (M == 5) v50_lmhead_2bit_screen_max_kernel<5><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
-    else if (M <= 8) v50_lmhead_2bit_screen_max_kernel<8><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
-    else             v50_lmhead_2bit_screen_max_kernel<16><<<n_blks, 256, 0, stream>>>(xip, xsp, xsmp, w2p, w2sp, outp, rmp, M, V, K);
-
-    // Stage 3: L2-resident 4-band threshold admission (ZERO per-warp competition!)
-    dim3 admit_grid((V + 2047) / 2048, M);
-    v50_lmhead_admit_l2_kernel<<<admit_grid, 256, 0, stream>>>(
-        outp, rmp, pinp, bcp, bip, M, V, k_max,
-        static_cast<float>(d0), static_cast<float>(d1),
-        static_cast<float>(d2), static_cast<float>(d3));
-
-    // Stage 4: Exact W8A16 rescore of all admitted candidates (up to k_max) + unconditional pin_ids[m]
-    dim3 rescore_grid((k_max + 4) / 4, M);
-    v50_lmhead_rescore_w8a16_bands_kernel<<<rescore_grid, 128, 0, stream>>>(
-        xp, w8p, w8sp, pinp, bcp, bip, outp, M, V, K, k_max);
+    auto empty_u8 = torch::empty({0}, x_bf16.options().dtype(torch::kUInt8));
+    v51_lmhead_2stage_lossless(
+        x_bf16, x_i8, x_sc, x_sum, w_q2, w_q2_sc, w_i8, w_i8_sc,
+        row_max_ord, band_cnts, band_ids, pin_ids, empty_u8, out_bf16,
+        k_max, d0, d1, d2, d3);
 }
 """

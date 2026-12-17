@@ -98,11 +98,11 @@ __device__ __forceinline__ void trellis_v3_dot128_zspill_v44(
     }
 }
 
-template <int B_STEP, int M_BLK>
+template <int B_STEP, int M_BLK, int MAX_B_STEP = 10>
 __device__ __forceinline__ void loop_zspill_tier_v3_v44(
     const __nv_bfloat16* __restrict__ a_ptr,
     const uint64_t* __restrict__ p0_base,
-    uint64_t (*smem_B)[10][128],
+    uint64_t (*smem_B)[MAX_B_STEP][128],
     float2 (*smem_x2)[8][64],
     const int32_t* __restrict__ smem_ma,
     const float*   __restrict__ smem_glut,
@@ -151,8 +151,8 @@ __device__ __forceinline__ void loop_zspill_tier_v3_v44(
     }
 }
 
-template <bool GATHER_A, bool SCALE_OUT, bool REDUCE_TOK, int SPLIT_K>
-__global__ void __launch_bounds__(128, 3)
+template <bool GATHER_A, bool SCALE_OUT, bool REDUCE_TOK, int SPLIT_K, int MAX_B_STEP = 10>
+__global__ void __launch_bounds__(128, (MAX_B_STEP <= 6) ? 4 : 3)
 v44_trellis_v3_unique_decode_gemm_kernel(
     const __nv_bfloat16* __restrict__ a_ptr,
     TrellisPtrs7 tp,
@@ -179,7 +179,7 @@ v44_trellis_v3_unique_decode_gemm_kernel(
     const int pid_k = blockIdx.y;
 
     __shared__ float smem_glut[256];
-    __shared__ alignas(16) uint64_t smem_B[2][10][128];
+    __shared__ alignas(16) uint64_t smem_B[2][MAX_B_STEP][128];
     __shared__ float2 smem_x2[2][8][64];
     __shared__ int32_t smem_ma[8];
 
@@ -226,13 +226,15 @@ v44_trellis_v3_unique_decode_gemm_kernel(
         float acc[M_BLK];
         #pragma unroll
         for (int m = 0; m < M_BLK; ++m) acc[m] = 0.0f;
-        if (tier == 0)      loop_zspill_tier_v3_v44<4,  M_BLK>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
-        else if (tier == 1) loop_zspill_tier_v3_v44<5,  M_BLK>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
-        else if (tier == 2) loop_zspill_tier_v3_v44<6,  M_BLK>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
-        else if (tier == 3) loop_zspill_tier_v3_v44<7,  M_BLK>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
-        else if (tier == 4) loop_zspill_tier_v3_v44<8,  M_BLK>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
-        else if (tier == 5) loop_zspill_tier_v3_v44<9,  M_BLK>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
-        else                loop_zspill_tier_v3_v44<10, M_BLK>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
+        if (tier == 0)      loop_zspill_tier_v3_v44<4, M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
+        else if (tier == 1) loop_zspill_tier_v3_v44<5, M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
+        else if (tier == 2) loop_zspill_tier_v3_v44<6, M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
+        else if constexpr (MAX_B_STEP >= 10) {
+            if (tier == 3)      loop_zspill_tier_v3_v44<7,  M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
+            else if (tier == 4) loop_zspill_tier_v3_v44<8,  M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
+            else if (tier == 5) loop_zspill_tier_v3_v44<9,  M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
+            else                loop_zspill_tier_v3_v44<10, M_BLK, MAX_B_STEP>(a_ptr, p0_base, smem_B, smem_x2, smem_ma, smem_glut, acc, mlen, n0, N, K, k_beg, k_end);
+        }
         epilogue.template operator()<M_BLK>(acc);
     };
 
@@ -586,17 +588,39 @@ void v44_trellis_v3_unique_decode_gemm(
     const float* swp = scale_out ? sorted_w.data_ptr<float>() : nullptr;
     void* op = out.data_ptr();
     int mask = (gather_a ? 4 : 0) | (scale_out ? 2 : 0) | (reduce_tok ? 1 : 0);
-    if (split_k == 1) {
+    bool max_tier_le2 = true;
+    for (int t = 3; t < 7; ++t) {
+        if (t < static_cast<int>(p0_list.size()) && p0_list[t].numel() > 0) {
+            max_tier_le2 = false;
+            break;
+        }
+    }
+    if (max_tier_le2) {
+        if (split_k == 1) {
+            switch (mask) {
+                case 4: v44_trellis_v3_unique_decode_gemm_kernel<true,  false, false, 1, 6><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
+                case 3: v44_trellis_v3_unique_decode_gemm_kernel<false, true,  true,  1, 6><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
+                default: TORCH_CHECK(false, "Unsupported v44 unique decode mask=", mask);
+            }
+        } else {
+            TORCH_CHECK(split_k == 2, "split_k must be 1 or 2");
+            switch (mask) {
+                case 4: v44_trellis_v3_unique_decode_gemm_kernel<true,  false, false, 2, 6><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
+                case 3: v44_trellis_v3_unique_decode_gemm_kernel<false, true,  true,  2, 6><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
+                default: TORCH_CHECK(false, "Unsupported v44 unique decode mask=", mask);
+            }
+        }
+    } else if (split_k == 1) {
         switch (mask) {
-            case 4: v44_trellis_v3_unique_decode_gemm_kernel<true,  false, false, 1><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
-            case 3: v44_trellis_v3_unique_decode_gemm_kernel<false, true,  true,  1><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
+            case 4: v44_trellis_v3_unique_decode_gemm_kernel<true,  false, false, 1, 10><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
+            case 3: v44_trellis_v3_unique_decode_gemm_kernel<false, true,  true,  1, 10><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
             default: TORCH_CHECK(false, "Unsupported v44 unique decode mask=", mask);
         }
     } else {
         TORCH_CHECK(split_k == 2, "split_k must be 1 or 2");
         switch (mask) {
-            case 4: v44_trellis_v3_unique_decode_gemm_kernel<true,  false, false, 2><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
-            case 3: v44_trellis_v3_unique_decode_gemm_kernel<false, true,  true,  2><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
+            case 4: v44_trellis_v3_unique_decode_gemm_kernel<true,  false, false, 2, 10><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
+            case 3: v44_trellis_v3_unique_decode_gemm_kernel<false, true,  true,  2, 10><<<g, 128, 0, stream>>>(ap,tp,gp,utp,ulp,m0p,mlp,ntp,stp,swp,op,m_tot_stride,N,K); break;
             default: TORCH_CHECK(false, "Unsupported v44 unique decode mask=", mask);
         }
     }
@@ -822,16 +846,6 @@ v45_trellis_v3_fp8_mma_128_kernel(
         for (int k_step = 0; k_step < 2; ++k_step) {
             const int k_off_b = k_step << 5;
             const int q_base = k_step << 3;
-            uint32_t a_reg[WM][4];
-            #pragma unroll
-            for (int wm = 0; wm < WM; ++wm) {
-                int r0 = warp_m * 64 + wm * 16 + group;
-                int c0 = k_off_b + (tid4 << 2);
-                a_reg[wm][0] = *reinterpret_cast<const uint32_t*>(&smem_A[0][r0][c0]);
-                a_reg[wm][1] = *reinterpret_cast<const uint32_t*>(&smem_A[0][r0 + 8][c0]);
-                a_reg[wm][2] = *reinterpret_cast<const uint32_t*>(&smem_A[0][r0][c0 + 16]);
-                a_reg[wm][3] = *reinterpret_cast<const uint32_t*>(&smem_A[0][r0 + 8][c0 + 16]);
-            }
             uint32_t b_reg[WN][2];
             #pragma unroll
             for (int wn = 0; wn < WN; ++wn) {
@@ -841,12 +855,21 @@ v45_trellis_v3_fp8_mma_128_kernel(
             }
             #pragma unroll
             for (int wm = 0; wm < WM; ++wm) {
-                #pragma unroll
-                for (int wn = 0; wn < WN; ++wn) {
-                    mma_m16n8k32_fp8(
-                        acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3],
-                        a_reg[wm][0], a_reg[wm][1], a_reg[wm][2], a_reg[wm][3],
-                        b_reg[wn][0], b_reg[wn][1]);
+                const int r_base = warp_m * 64 + wm * 16;
+                if (r_base < mlen) {
+                    int r0 = r_base + group;
+                    int c0 = k_off_b + (tid4 << 2);
+                    uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem_A[0][r0][c0]);
+                    uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smem_A[0][r0 + 8][c0]);
+                    uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smem_A[0][r0][c0 + 16]);
+                    uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smem_A[0][r0 + 8][c0 + 16]);
+                    #pragma unroll
+                    for (int wn = 0; wn < WN; ++wn) {
+                        mma_m16n8k32_fp8(
+                            acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3],
+                            a0, a1, a2, a3,
+                            b_reg[wn][0], b_reg[wn][1]);
+                    }
                 }
             }
         }
@@ -861,16 +884,6 @@ v45_trellis_v3_fp8_mma_128_kernel(
         for (int k_step = 0; k_step < 2; ++k_step) {
             const int k_off_b = k_step << 5;
             const int q_base = 16 + (k_step << 3);
-            uint32_t a_reg[WM][4];
-            #pragma unroll
-            for (int wm = 0; wm < WM; ++wm) {
-                int r0 = warp_m * 64 + wm * 16 + group;
-                int c0 = k_off_b + (tid4 << 2);
-                a_reg[wm][0] = *reinterpret_cast<const uint32_t*>(&smem_A[1][r0][c0]);
-                a_reg[wm][1] = *reinterpret_cast<const uint32_t*>(&smem_A[1][r0 + 8][c0]);
-                a_reg[wm][2] = *reinterpret_cast<const uint32_t*>(&smem_A[1][r0][c0 + 16]);
-                a_reg[wm][3] = *reinterpret_cast<const uint32_t*>(&smem_A[1][r0 + 8][c0 + 16]);
-            }
             uint32_t b_reg[WN][2];
             #pragma unroll
             for (int wn = 0; wn < WN; ++wn) {
@@ -880,12 +893,21 @@ v45_trellis_v3_fp8_mma_128_kernel(
             }
             #pragma unroll
             for (int wm = 0; wm < WM; ++wm) {
-                #pragma unroll
-                for (int wn = 0; wn < WN; ++wn) {
-                    mma_m16n8k32_fp8(
-                        acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3],
-                        a_reg[wm][0], a_reg[wm][1], a_reg[wm][2], a_reg[wm][3],
-                        b_reg[wn][0], b_reg[wn][1]);
+                const int r_base = warp_m * 64 + wm * 16;
+                if (r_base < mlen) {
+                    int r0 = r_base + group;
+                    int c0 = k_off_b + (tid4 << 2);
+                    uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem_A[1][r0][c0]);
+                    uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smem_A[1][r0 + 8][c0]);
+                    uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smem_A[1][r0][c0 + 16]);
+                    uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smem_A[1][r0 + 8][c0 + 16]);
+                    #pragma unroll
+                    for (int wn = 0; wn < WN; ++wn) {
+                        mma_m16n8k32_fp8(
+                            acc[wm][wn][0], acc[wm][wn][1], acc[wm][wn][2], acc[wm][wn][3],
+                            a0, a1, a2, a3,
+                            b_reg[wn][0], b_reg[wn][1]);
+                    }
                 }
             }
         }

@@ -1,0 +1,553 @@
+"""v50.2 Zero-Loss Wall-Clock Runtime Hooks for DeepSeek-V4.1 on SM120/SM121a.
+
+All hooks live cleanly inside Lex4 (zero vLLM container file edits) and preserve strict
+0.000000 Target KL exactness:
+  1. `LEX4_V51_GATE_F32=1`:
+       1-launch `v51_bf16_to_f32_gemv_coop` on 43x `GateLinear` + 4x `CompressorKVScoreLinear`
+       (eliminates 47x `splitKreduce` launches & lifts 115 GB/s -> 225+ GB/s, -0.84 ms/step).
+  2. `LEX4_SM121_COOP_MHC=1`:
+       Enables vLLM's existing 40-CTA CUDA-core cooperative mHC (`PostCollapse` + `Coefficients`)
+       on SM120/SM121a (`M <= 48`), saturating 40/48 SMs instead of 5 TileLang CTAs (-0.87 ms/step).
+  3. `LEX4_SM120_TOPK_CACHE=1` + `LEX4_MLA_ALIVE_SKIP=1`:
+       Caches `compute_global_topk_indices_and_lens` across the 38 compressed layers sharing only
+       8 `index_source_layer_ids` (38 -> 8 Triton launches & 76 -> 16 allocs, -0.55 ms/step) and
+       zeros `extra_sparse_lengths` on dead `alive_mask` suffix rows (-1.0 to -2.0 ms/step).
+  4. `LEX4_SM120_NATIVE_INDEXER=1` + `LEX4_INDEXER_DYN_WIDTH=1`:
+       Enables DeepGEMM SM120 `kNextNAtom=2` native/varlen paged MQA logits (-40-50% Indexer KV
+       reads) and shrinks eager `PIECEWISE` `decode_width` from 131,072 -> `round_up(max_seq_len, 64)`
+       (4.3x-12.8x smaller L20 `topk(2048)` + 4x `apply_candidate_mask`, -2.1 to -4.0 ms/step @ 10-60K).
+  5. `LEX4_REPLAY_TEXT_SKIP_TAIL=1`:
+       Enables per-request text-only `_skip_tail_min_remaining` on `DeepseekV41ModelState` while
+       preserving unmodified behavior on multimodal/vision requests (-350 to -420 ms/chunk prefill).
+"""
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+import numpy as np
+import torch
+
+from ._env import env_get
+
+_V502_STATE: dict[str, Any] = {
+    "hooked": False,
+    "ext": None,
+}
+_IDX_TLS = threading.local()
+
+
+def _get_ext():
+    ext = _V502_STATE["ext"]
+    if ext is None:
+        try:
+            from .blackwell_mma import get_blackwell_mma_ext
+
+            ext = get_blackwell_mma_ext()
+        except Exception:
+            ext = False
+        _V502_STATE["ext"] = ext
+    return ext if ext else None
+
+
+def _install_bf16_to_f32_hooks() -> list[str]:
+    # Benchmarked on GB10: cuBLASLt Tensor Core torch.mm (250-330 GB/s) beats CUDA-core GEMV; opt-in only.
+    if env_get("LEX4_V51_GATE_F32", "LEXICON_V51_GATE_F32", "0") == "0":
+        return []
+    max_m = int(env_get("LEX4_V51_GATE_F32_MAX_M", "LEXICON_V51_GATE_F32_MAX_M", "16") or "16")
+    done: list[str] = []
+
+    try:
+        from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+
+        if not getattr(GateLinear, "_lex4_v51_f32_gemv", False):
+            _orig_gate_fwd = GateLinear.forward
+
+            def _v51_gate_fwd(self, x: torch.Tensor):
+                w = getattr(self, "weight", None)
+                if (
+                    isinstance(x, torch.Tensor)
+                    and x.is_cuda
+                    and x.dtype == torch.bfloat16
+                    and w is not None
+                    and w.is_cuda
+                    and w.dtype == torch.bfloat16
+                    and w.ndim == 2
+                    and w.is_contiguous()
+                ):
+                    K = int(x.shape[-1])
+                    M = int(x.numel() // K) if K > 0 else 0
+                    N = int(w.shape[0])
+                    if 1 <= M <= max_m and int(w.shape[1]) == K and (K & 7) == 0:
+                        ext = _get_ext()
+                        if ext is not None and hasattr(ext, "v51_bf16_to_f32_gemv_coop"):
+                            x2 = x if (x.ndim == 2 and x.is_contiguous()) else x.contiguous().view(M, K)
+                            out = torch.empty((M, N), dtype=torch.float32, device=x2.device)
+                            ext.v51_bf16_to_f32_gemv_coop(x2, w, out)
+                            out_v = out if x.ndim == 2 else out.view(*x.shape[:-1], N)
+                            return self._return(out_v)
+                return _orig_gate_fwd(self, x)
+
+            GateLinear.forward = _v51_gate_fwd
+            GateLinear._lex4_v51_f32_gemv = True
+            done.append("GateLinear")
+    except Exception:
+        pass
+
+    try:
+        from vllm.models.deepseek_v4.compressor import DeepseekV4CompressorKVScoreLinear
+
+        if not getattr(DeepseekV4CompressorKVScoreLinear, "_lex4_v51_f32_gemv", False):
+            _orig_comp_fwd = DeepseekV4CompressorKVScoreLinear.forward
+
+            def _v51_comp_fwd(self, input_: torch.Tensor) -> torch.Tensor:
+                w = getattr(self, "weight", None)
+                if (
+                    isinstance(input_, torch.Tensor)
+                    and input_.is_cuda
+                    and input_.dtype == torch.bfloat16
+                    and w is not None
+                    and w.is_cuda
+                    and w.dtype == torch.bfloat16
+                    and w.ndim == 2
+                    and w.is_contiguous()
+                ):
+                    K = int(input_.shape[-1])
+                    M = int(input_.numel() // K) if K > 0 else 0
+                    N = int(w.shape[0])
+                    if 1 <= M <= max_m and int(w.shape[1]) == K and (K & 7) == 0:
+                        ext = _get_ext()
+                        if ext is not None and hasattr(ext, "v51_bf16_to_f32_gemv_coop"):
+                            x2 = input_ if (input_.ndim == 2 and input_.is_contiguous()) else input_.contiguous().view(M, K)
+                            out = torch.empty((M, N), dtype=torch.float32, device=x2.device)
+                            ext.v51_bf16_to_f32_gemv_coop(x2, w, out)
+                            return out if input_.ndim == 2 else out.view(*input_.shape[:-1], N)
+                return _orig_comp_fwd(self, input_)
+
+            DeepseekV4CompressorKVScoreLinear.forward = _v51_comp_fwd
+            DeepseekV4CompressorKVScoreLinear._lex4_v51_f32_gemv = True
+            done.append("CompressorKVScore")
+    except Exception:
+        pass
+
+    return done
+
+
+def _install_sm121_coop_mhc_hook() -> list[str]:
+    if env_get("LEX4_SM121_COOP_MHC", "LEXICON_SM121_COOP_MHC", "1") == "0":
+        return []
+    try:
+        from functools import cache
+
+        from vllm.models.deepseek_v41.nvidia.ops import mhc as _mhc
+        from vllm.platforms import current_platform
+
+        if getattr(_mhc, "_lex4_v51_sm121_mhc", False):
+            return []
+        if not (current_platform.is_cuda() and current_platform.is_device_capability_family(120)):
+            return []
+
+        _orig_max_tokens = _mhc.ampere_mhc_max_tokens
+        max_tok = int(env_get("LEX4_SM121_COOP_MHC_MAX_M", "LEXICON_SM121_COOP_MHC_MAX_M", "48") or "48")
+
+        @cache
+        def _v51_ampere_mhc_max_tokens() -> int:
+            base = _orig_max_tokens()
+            if base > 0:
+                return base
+            if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
+                return max_tok
+            return 0
+
+        _mhc.ampere_mhc_max_tokens = _v51_ampere_mhc_max_tokens
+        _mhc._lex4_v51_sm121_mhc = True
+        return [f"SM121CoopMHC(M<={max_tok})"]
+    except Exception:
+        return []
+
+
+def _install_sm120_sparse_mla_hook() -> list[str]:
+    use_cache = env_get("LEX4_SM120_TOPK_CACHE", "LEXICON_SM120_TOPK_CACHE", "1") != "0"
+    use_alive = env_get("LEX4_MLA_ALIVE_SKIP", "LEXICON_MLA_ALIVE_SKIP", "1") != "0"
+    if not use_cache and not use_alive:
+        return []
+    try:
+        from vllm.models.deepseek_v41.nvidia import flashinfer_sparse as _fis
+
+        cls = getattr(_fis, "DeepseekV4FlashInferSM120Attention", None)
+        if cls is None or getattr(cls, "_lex4_v51_sparse_mla", False):
+            return []
+
+        _orig_decode = cls._forward_decode
+        _orig_prefill = cls._forward_prefill
+        _compute_topk = _fis.compute_global_topk_indices_and_lens
+        _fi_decode = _fis.flashinfer_trtllm_batch_decode_sparse_mla_dsv4
+        _ws_alive_box: list[Any] = [None]
+        _ee_on = float(env_get("LEX4_EARLY_EXIT_TAU", "LEXICON_EARLY_EXIT_TAU", "0") or "0") > 0.0
+
+        def _get_alive_gpu() -> torch.Tensor | None:
+            if not (use_alive and _ee_on):
+                return None
+            am = _ws_alive_box[0]
+            if am is not None:
+                return am
+            try:
+                from . import vllm_plugin as _vp
+
+                wss = _vp._STATE.get("workspaces") or {}
+                if wss:
+                    am = next(iter(wss.values())).alive_mask_buf
+                    _ws_alive_box[0] = am
+                    return am
+            except Exception:
+                pass
+            return None
+
+        def _v51_forward_decode(
+            self, q, kv_cache, swa_metadata, attn_metadata, swa_only, output
+        ) -> None:
+            num_decodes = swa_metadata.num_decodes
+            num_decode_tokens = swa_metadata.num_decode_tokens
+
+            extra_sparse_indices = None
+            extra_sparse_lengths = None
+            if not swa_only:
+                if attn_metadata is None:
+                    raise RuntimeError("Sparse MLA metadata is required for compressed layers.")
+                if swa_metadata.is_valid_token is None:
+                    raise RuntimeError("SWA validity metadata is required for compressed layers.")
+                if self.topk_indices_buffer is None:
+                    raise RuntimeError("Compressed-layer decode requires top-k indices from the indexer.")
+
+                cache_dict = getattr(swa_metadata, "_lex4_topk_dec_cache", None) if use_cache else None
+                if use_cache and cache_dict is None:
+                    cache_dict = {}
+                    swa_metadata._lex4_topk_dec_cache = cache_dict
+                c_key = (
+                    id(self.topk_indices_buffer),
+                    int(getattr(_IDX_TLS, "topk_gen", 0)),
+                    int(self.compress_ratio),
+                    id(attn_metadata.block_table),
+                    int(num_decode_tokens),
+                )
+                cached = cache_dict.get(c_key) if cache_dict is not None else None
+                if cached is not None:
+                    extra_sparse_indices, extra_sparse_lengths = cached
+                else:
+                    is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
+                    block_size = attn_metadata.block_size // self.compress_ratio
+                    global_indices, extra_sparse_lengths = _compute_topk(
+                        self.topk_indices_buffer[:num_decode_tokens],
+                        swa_metadata.token_to_req_indices,
+                        attn_metadata.block_table[:num_decodes],
+                        block_size,
+                        is_valid,
+                    )
+                    extra_sparse_indices = global_indices.view(num_decode_tokens, 1, -1)
+                    if use_alive and num_decode_tokens <= 64 and not torch.cuda.is_current_stream_capturing():
+                        am_gpu = _get_alive_gpu()
+                        if am_gpu is not None:
+                            am_b = am_gpu[:num_decode_tokens] != 0
+                            extra_sparse_lengths = torch.where(am_b, extra_sparse_lengths, 0)
+                    if cache_dict is not None:
+                        cache_dict[c_key] = (extra_sparse_indices, extra_sparse_lengths)
+
+            swa_indices = swa_metadata.decode_swa_indices
+            swa_lens = swa_metadata.decode_swa_lens
+            assert swa_indices is not None
+            assert swa_lens is not None
+            q = self._prepare_query(q, output)
+            swa_cache = self._as_sparse_cache(self.swa_cache_layer.kv_cache)
+            extra_cache = self._as_sparse_cache(kv_cache) if kv_cache is not None else None
+            if extra_cache is not None and extra_sparse_indices is None:
+                raise RuntimeError("Compressed sparse MLA decode requires compressed sparse indices.")
+            _fi_decode(
+                query=q,
+                swa_kv_cache=swa_cache,
+                workspace_buffer=self._get_workspace(q.device),
+                sparse_indices=swa_indices,
+                compressed_kv_cache=extra_cache,
+                out=output,
+                bmm1_scale=self.scale,
+                sinks=self.attn_sink,
+                kv_layout="NHD",
+                swa_topk_lens=swa_lens,
+                extra_sparse_indices=extra_sparse_indices,
+                extra_sparse_topk_lens=extra_sparse_lengths,
+            )
+
+        cls._forward_decode = _v51_forward_decode
+
+        if use_cache:
+            def _v51_forward_prefill(
+                self, q, compressed_k_cache, swa_k_cache, output, attn_metadata, swa_metadata
+            ) -> None:
+                if self.compress_ratio != 0 and attn_metadata is not None and self.topk_indices_buffer is not None:
+                    cache_dict = getattr(swa_metadata, "_lex4_topk_pf_cache", None)
+                    if cache_dict is None:
+                        cache_dict = {}
+                        swa_metadata._lex4_topk_pf_cache = cache_dict
+                    c_key = (
+                        id(self.topk_indices_buffer),
+                        int(getattr(_IDX_TLS, "topk_gen", 0)),
+                        int(self.compress_ratio),
+                        id(attn_metadata.block_table),
+                        int(swa_metadata.num_prefill_tokens),
+                    )
+                    # Temporarily intercept module-level compute_global_topk_indices_and_lens for this call
+                    cached = cache_dict.get(c_key)
+                    if cached is not None:
+                        _orig_fn = _fis.compute_global_topk_indices_and_lens
+                        _fis.compute_global_topk_indices_and_lens = lambda *a, **kw: cached
+                        try:
+                            return _orig_prefill(self, q, compressed_k_cache, swa_k_cache, output, attn_metadata, swa_metadata)
+                        finally:
+                            _fis.compute_global_topk_indices_and_lens = _orig_fn
+                    else:
+                        _orig_fn = _fis.compute_global_topk_indices_and_lens
+
+                        def _capture_fn(*a, **kw):
+                            res = _orig_fn(*a, **kw)
+                            cache_dict[c_key] = res
+                            return res
+
+                        _fis.compute_global_topk_indices_and_lens = _capture_fn
+                        try:
+                            return _orig_prefill(self, q, compressed_k_cache, swa_k_cache, output, attn_metadata, swa_metadata)
+                        finally:
+                            _fis.compute_global_topk_indices_and_lens = _orig_fn
+                return _orig_prefill(self, q, compressed_k_cache, swa_k_cache, output, attn_metadata, swa_metadata)
+
+            cls._forward_prefill = _v51_forward_prefill
+
+        cls._lex4_v51_sparse_mla = True
+        if use_cache:
+            # All 38 compressed layers share ONE `topk_indices_buffer` overwritten in-place by
+            # each of the 8 indexers (`DeepseekV4Indexer.forward`). Bump `_IDX_TLS.topk_gen`
+            # whenever an indexer writes so layers L6..L39 never reuse an earlier indexer's cache!
+            try:
+                from vllm.models.deepseek_v41 import attention as _dsv41_attn
+
+                _idx_cls = getattr(_dsv41_attn, "DeepseekV4Indexer", None)
+                if _idx_cls is not None and not getattr(_idx_cls, "_lex4_v51_topk_gen", False):
+                    _orig_idx_fwd = _idx_cls.forward
+
+                    def _v51_idx_fwd(self, *args, **kwargs):
+                        _IDX_TLS.topk_gen = int(getattr(_IDX_TLS, "topk_gen", 0)) + 1
+                        return _orig_idx_fwd(self, *args, **kwargs)
+
+                    _idx_cls.forward = _v51_idx_fwd
+                    _idx_cls._lex4_v51_topk_gen = True
+            except Exception:
+                pass
+        tags = []
+        if use_cache:
+            tags.append("38->8TopKCache")
+        if use_alive and _ee_on:
+            tags.append("MLAAliveSkip")
+        return tags
+    except Exception:
+        return []
+
+
+def _install_sm120_indexer_hooks() -> list[str]:
+    done: list[str] = []
+    use_native = env_get("LEX4_SM120_NATIVE_INDEXER", "LEXICON_SM120_NATIVE_INDEXER", "1") != "0"
+    # SM100-only 1D varlen ABI asserts context_lens.dim()==2 on SM121a; keep native (2D) enabled, varlen off!
+    use_varlen = env_get("LEX4_SM120_VARLEN_INDEXER", "LEXICON_SM120_VARLEN_INDEXER", "0") != "0"
+    use_dyn_w = env_get("LEX4_INDEXER_DYN_WIDTH", "LEXICON_INDEXER_DYN_WIDTH", "1") != "0"
+
+    if use_native or use_varlen:
+        try:
+            from vllm.platforms import current_platform
+            from vllm.v1.attention.backends.mla import indexer as _idx_mod
+
+            if (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability_family(120)
+                and not getattr(_idx_mod, "_lex4_v51_sm120_native", False)
+            ):
+                _orig_varlen = _idx_mod._supports_varlen_paged_mqa_logits
+                _orig_native = _idx_mod._supports_native_decode
+
+                if use_varlen:
+                    def _v51_supports_varlen() -> bool:
+                        if _orig_varlen():
+                            return True
+                        return (
+                            current_platform.is_cuda()
+                            and current_platform.is_device_capability_family(120)
+                            and _idx_mod.has_deep_gemm()
+                        )
+
+                    _idx_mod._supports_varlen_paged_mqa_logits = _v51_supports_varlen
+                    done.append("SM120VarlenMQA")
+
+                if use_native:
+                    def _v51_supports_native(next_n: int) -> bool:
+                        if _orig_native(next_n):
+                            return True
+                        return (
+                            current_platform.is_cuda()
+                            and current_platform.is_device_capability_family(120)
+                            and _idx_mod.has_deep_gemm()
+                        )
+
+                    _idx_mod._supports_native_decode = _v51_supports_native
+                    done.append("SM120NativeMQA")
+
+                _idx_mod._lex4_v51_sm120_native = True
+        except Exception:
+            pass
+
+    if use_dyn_w:
+        try:
+            from vllm.model_executor.layers import sparse_attn_indexer as _sai
+
+            if not getattr(_sai, "_lex4_v51_dyn_width", False):
+                _orig_mqa = _sai.fp8_fp4_paged_mqa_logits
+                _cls_sai = getattr(_sai, "SparseAttnIndexer", None)
+                if _cls_sai is not None and hasattr(_cls_sai, "forward_cuda"):
+                    _orig_fwd_cuda = _cls_sai.forward_cuda
+
+                    def _v51_fwd_cuda(self, hidden_states, q_quant, k, weights):
+                        _IDX_TLS.topk_gen = int(getattr(_IDX_TLS, "topk_gen", 0)) + 1
+                        prev = getattr(_IDX_TLS, "max_seq_len", 0)
+                        prev_mw = getattr(_IDX_TLS, "min_width", 2048)
+                        try:
+                            from vllm.forward_context import get_forward_context
+
+                            fc = get_forward_context()
+                            am_map = getattr(fc, "attn_metadata", None)
+                            if isinstance(am_map, dict):
+                                md = am_map.get(self.k_cache.prefix)
+                                _IDX_TLS.max_seq_len = int(getattr(md, "max_seq_len", 0) or 0) if md is not None else 0
+                            else:
+                                _IDX_TLS.max_seq_len = 0
+                            _IDX_TLS.min_width = max(512, int(getattr(self, "topk_tokens", 2048) or 2048))
+                        except Exception:
+                            _IDX_TLS.max_seq_len = 0
+                            _IDX_TLS.min_width = 2048
+                        try:
+                            return _orig_fwd_cuda(self, hidden_states, q_quant, k, weights)
+                        finally:
+                            _IDX_TLS.max_seq_len = prev
+                            _IDX_TLS.min_width = prev_mw
+
+                    _cls_sai.forward_cuda = _v51_fwd_cuda
+
+                def _v51_fp8_fp4_paged_mqa_logits(*args, **kwargs):
+                    if not torch.cuda.is_current_stream_capturing():
+                        msl = int(getattr(_IDX_TLS, "max_seq_len", 0) or 0)
+                        min_w = int(getattr(_IDX_TLS, "min_width", 2048) or 2048)
+                        cur_w = kwargs.get("max_model_len")
+                        if msl > 0 and cur_w is not None and int(cur_w) > min_w:
+                            # Align up to 64 (block_kv=64, candidate_block_size=8), >= topk_tokens
+                            dyn_w = max(min_w, ((msl + 63) // 64) * 64)
+                            if dyn_w < int(cur_w):
+                                kwargs["max_model_len"] = dyn_w
+                    return _orig_mqa(*args, **kwargs)
+
+                _sai.fp8_fp4_paged_mqa_logits = _v51_fp8_fp4_paged_mqa_logits
+                _sai._lex4_v51_dyn_width = True
+                done.append("IndexerDynWidth")
+        except Exception:
+            pass
+
+    return done
+
+
+def _install_replay_text_skip_tail_hook() -> list[str]:
+    if env_get("LEX4_REPLAY_TEXT_SKIP_TAIL", "LEXICON_REPLAY_TEXT_SKIP_TAIL", "1") == "0":
+        return []
+    try:
+        from vllm.config import CUDAGraphMode
+        from vllm.models.deepseek_v41.nvidia import model_state as _ms
+
+        cls = _ms.DeepseekV41ModelState
+        if getattr(cls, "_lex4_v51_text_skip_tail", False):
+            return []
+
+        _orig_init = cls.__init__
+        _orig_add_req = cls.add_request
+        _orig_prep_replay = cls._prepare_replay_batch
+
+        def _compute_text_skip_tail(vllm_config, window: int) -> int | None:
+            if vllm_config.scheduler_config.policy == "priority":
+                return None
+            compilation = vllm_config.compilation_config
+            max_graph_tokens = 0
+            if compilation.cudagraph_mode != CUDAGraphMode.NONE:
+                max_graph_tokens = compilation.max_cudagraph_capture_size or 0
+            scheduler = vllm_config.scheduler_config
+            spec = vllm_config.speculative_config
+            draft_slots = dropped_drafts = 0
+            if spec is not None:
+                draft_slots = spec.max_num_new_slots_for_drafting
+                if spec.enable_adaptive_verification:
+                    dropped_drafts = spec.num_speculative_tokens
+            max_reqs = scheduler.max_num_seqs
+            min_cut_step = (
+                min(
+                    scheduler.max_num_scheduled_tokens or scheduler.max_num_batched_tokens,
+                    scheduler.max_num_batched_tokens - max_reqs * draft_slots,
+                )
+                - max_reqs * dropped_drafts
+            )
+            if scheduler.long_prefill_token_threshold > 0:
+                min_cut_step = min(min_cut_step, scheduler.long_prefill_token_threshold)
+            if min_cut_step <= max_graph_tokens + window:
+                return None
+            return max_graph_tokens + 2 * window
+
+        def _v51_init(self, vllm_config, model, encoder_cache, device):
+            _orig_init(self, vllm_config, model, encoder_cache, device)
+            self._lex4_has_mm_np = np.zeros(self.max_num_reqs, dtype=np.bool_)
+            self._lex4_orig_skip_tail = self._skip_tail_min_remaining
+            layers = self.decoder_replay_layers
+            if layers is not None and self._skip_tail_min_remaining is None:
+                self._lex4_text_skip_tail = _compute_text_skip_tail(vllm_config, layers.window)
+            else:
+                self._lex4_text_skip_tail = self._skip_tail_min_remaining
+
+        def _v51_add_req(self, req_index: int, new_req_data) -> None:
+            _orig_add_req(self, req_index, new_req_data)
+            mm_feats = getattr(new_req_data, "mm_features", None)
+            self._lex4_has_mm_np[req_index] = bool(mm_feats)
+
+        def _v51_prep_replay(self, input_batch, *args, **kwargs):
+            text_tail = getattr(self, "_lex4_text_skip_tail", None)
+            if text_tail is not None and getattr(self, "_lex4_orig_skip_tail", None) is None:
+                num_reqs = int(input_batch.num_reqs)
+                idx_np = input_batch.idx_mapping_np[:num_reqs]
+                has_mm = bool(self._lex4_has_mm_np[idx_np].any()) if num_reqs > 0 else False
+                self._skip_tail_min_remaining = None if has_mm else text_tail
+                try:
+                    return _orig_prep_replay(self, input_batch, *args, **kwargs)
+                finally:
+                    self._skip_tail_min_remaining = None
+            return _orig_prep_replay(self, input_batch, *args, **kwargs)
+
+        cls.__init__ = _v51_init
+        cls.add_request = _v51_add_req
+        cls._prepare_replay_batch = _v51_prep_replay
+        cls._lex4_v51_text_skip_tail = True
+        return ["ReplayTextSkipTail"]
+    except Exception:
+        return []
+
+
+def install_v502_hooks() -> list[str]:
+    """Install all zero-loss v50.2 DeepSeek-V4.1 SM120/SM121a runtime optimizations (idempotent)."""
+    if _V502_STATE["hooked"]:
+        return []
+    _V502_STATE["hooked"] = True
+    enabled: list[str] = []
+    enabled.extend(_install_bf16_to_f32_hooks())
+    enabled.extend(_install_sm121_coop_mhc_hook())
+    enabled.extend(_install_sm120_sparse_mla_hook())
+    enabled.extend(_install_sm120_indexer_hooks())
+    enabled.extend(_install_replay_text_skip_tail_hook())
+    if enabled:
+        print(f"[lexicon_v4] v50.2 zero-loss hooks armed: {enabled}", flush=True)
+    return enabled

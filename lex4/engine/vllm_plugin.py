@@ -1569,10 +1569,12 @@ def register():
     from .engram_pager import install_engram_disk_hook
     from .mxfp8_gemv import install_mxfp8_decode_gemv_hooks
     from .ple_quant import install_ple_quant_hook
+    from .v502_hooks import install_v502_hooks
 
     install_engram_disk_hook()
     install_mxfp8_decode_gemv_hooks()
     install_ple_quant_hook()
+    install_v502_hooks()
     if patched:
         print(f"[lexicon_v4] universal plugin registered on {patched} (auto-detects lex4-manifest.json)", flush=True)
 

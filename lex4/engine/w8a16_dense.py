@@ -51,6 +51,10 @@ _W8_STATE: dict[str, Any] = {
     "lm50_pin_ids": None,
     "lm50_pin_buf": None,
     "lm50_empty_i32": None,
+    "lm51_alive_mask": None,
+    "lm51_empty_u8": None,
+    "lm51_draft_call": False,
+    "lm51_draft_k_max": 64,
     "retired_bufs": [],
 }
 
@@ -436,19 +440,38 @@ def w8a16_linear(
     ):
         out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
         x_i8, x_sc = _get_i8_act_bufs(M, K, x2.device)
-        if lm2_mode == "v50" and hasattr(ext, "v50_lmhead_2stage_lossless"):
+        if lm2_mode == "v50" and (hasattr(ext, "v51_lmhead_2stage_lossless") or hasattr(ext, "v50_lmhead_2stage_lossless")):
             x_sum, rmax_ord, band_cnts, band_ids, empty_i32 = _get_lmhead_v50_bufs(M, lm2_k_rescore, x2.device)
-            pin = _W8_STATE["lm50_pin_ids"]
+            is_draft = bool(_W8_STATE["lm51_draft_call"])
+            eff_k = min(lm2_k_rescore, int(_W8_STATE["lm51_draft_k_max"])) if is_draft else lm2_k_rescore
+            pin = None if is_draft else _W8_STATE["lm50_pin_ids"]
             pin_arg = (
                 pin
                 if (pin is not None and pin.device == x2.device and int(pin.numel()) == M)
                 else empty_i32
             )
-            ext.v50_lmhead_2stage_lossless(
-                x2, x_i8, x_sc, x_sum, w_q2, w_q2_sc, w_i8, w_sc,
-                rmax_ord, band_cnts, band_ids, pin_arg, out, lm2_k_rescore,
-                1.5, 4.5, 9.0, 13.5,
-            )
+            if hasattr(ext, "v51_lmhead_2stage_lossless"):
+                eu8 = _W8_STATE["lm51_empty_u8"]
+                if eu8 is None or eu8.device != x2.device:
+                    eu8 = torch.empty((0,), dtype=torch.uint8, device=x2.device)
+                    _W8_STATE["lm51_empty_u8"] = eu8
+                am = None if is_draft else _W8_STATE["lm51_alive_mask"]
+                am_arg = (
+                    am[:M]
+                    if (am is not None and am.device == x2.device and int(am.numel()) >= M)
+                    else eu8
+                )
+                ext.v51_lmhead_2stage_lossless(
+                    x2, x_i8, x_sc, x_sum, w_q2, w_q2_sc, w_i8, w_sc,
+                    rmax_ord, band_cnts, band_ids, pin_arg, am_arg, out, eff_k,
+                    (4.5 if is_draft else 1.5), 4.5, 9.0, 13.5,
+                )
+            else:
+                ext.v50_lmhead_2stage_lossless(
+                    x2, x_i8, x_sc, x_sum, w_q2, w_q2_sc, w_i8, w_sc,
+                    rmax_ord, band_cnts, band_ids, pin_arg, out, eff_k,
+                    (4.5 if is_draft else 1.5), 4.5, 9.0, 13.5,
+                )
         else:
             x_sum, blk_val, blk_idx, top_ids = _get_lmhead_2stage_bufs(M, N, lm2_k_rescore, x2.device)
             ext.v47_lmhead_2stage_exact(
@@ -727,7 +750,25 @@ def _make_method_classes(
                 pad64_small_m=pad64_small_m,
             )
 
-    return Lex4W8A16LinearMethod(), Lex4FP8LinearMethod(), Lex4W8A16LMHeadMethod(), Lex4FP8LMHeadMethod()
+    class Lex4LUT4LMHeadMethod(UnquantizedEmbeddingMethod):
+        def apply(self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+            orig_shape = x.shape
+            K = int(orig_shape[-1])
+            M = int(x.numel() // K) if K > 0 else 0
+            N = int(layer.lex4_w_q4.shape[0])
+            if M == 0:
+                return torch.empty((*orig_shape[:-1], N), dtype=x.dtype, device=x.device)
+            x2 = x.contiguous().view(M, K)
+            if x2.dtype != torch.bfloat16:
+                x2 = x2.to(torch.bfloat16)
+            ext = _get_ext()
+            out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
+            ext.v51_lut4_u4_smem_rht32_gemv_coop(x2, layer.lex4_w_q4, layer.lex4_w_q4_sc, out)
+            if bias is not None:
+                out.add_(bias)
+            return out.view(*orig_shape[:-1], N)
+
+    return Lex4W8A16LinearMethod(), Lex4FP8LinearMethod(), Lex4W8A16LMHeadMethod(), Lex4FP8LMHeadMethod(), Lex4LUT4LMHeadMethod()
 
 
 def _convert_module_to_i8(
@@ -883,7 +924,7 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
     qkv_nvfp4_mode = (env_get("LEX4_PREFILL_QKV_NVFP4", "LEXICON_PREFILL_QKV_NVFP4", "0") or "0").strip().lower()
     qkv_nvfp4_prefill = qkv_nvfp4_mode not in ("0", "false", "off", "none", "")
 
-    i8_method, fp8_method, i8_head_method, fp8_head_method = _make_method_classes(
+    i8_method, fp8_method, i8_head_method, fp8_head_method, lut4_head_method = _make_method_classes(
         gemv_max_m,
         fp8_gemv_max_m,
         int8_mm_max_m,
@@ -991,19 +1032,58 @@ def apply_w8a16_to_models(target_model: nn.Module, draft_model: nn.Module | None
                 new_b += nb
 
     if draft_model is not None and (enable_draft or enable_lmhead):
+        markov_w4 = env_get("LEX4_MARKOV_W4", "LEXICON_MARKOV_W4", "1") != "0"
+        _W8_STATE["lm51_draft_k_max"] = int(env_get("LEX4_DSPARK_LMHEAD_KMAX", "LEXICON_DSPARK_LMHEAD_KMAX", "64") or "64")
+        if hasattr(draft_model, "compute_draft_logits") and not getattr(draft_model, "_lex4_v51_draft_kmax", False):
+            _orig_cdl = draft_model.compute_draft_logits
+
+            def _v51_compute_draft_logits(hidden_states: torch.Tensor, _fn=_orig_cdl) -> torch.Tensor:
+                _W8_STATE["lm51_draft_call"] = True
+                try:
+                    return _fn(hidden_states)
+                finally:
+                    _W8_STATE["lm51_draft_call"] = False
+
+            draft_model.compute_draft_logits = _v51_compute_draft_logits
+            draft_model._lex4_v51_draft_kmax = True
         for name, mod in draft_model.named_modules():
             if isinstance(mod, ParallelLMHead) and name.endswith("markov_w2"):
                 if not getattr(mod, "_retain_weight_for_gather", False):
-                    ob, nb = _convert_module_to_i8(
-                        mod,
-                        i8_head_method,
-                        add_q4_decode=False,
-                        add_q2_screen=False,
-                    )
-                    if ob > 0:
+                    w_m = getattr(mod, "weight", None)
+                    if (
+                        markov_w4
+                        and w_m is not None
+                        and w_m.is_cuda
+                        and w_m.dtype == torch.bfloat16
+                        and w_m.ndim == 2
+                        and (int(w_m.shape[1]) & 31) == 0
+                    ):
+                        from .mxfp8_gemv import quantize_weight_rht32_lut4
+
+                        ob = int(w_m.numel() * w_m.element_size())
+                        wq4, wsc = quantize_weight_rht32_lut4(w_m)
+                        nb = int(wq4.numel() + wsc.numel() * wsc.element_size())
+                        mod.register_buffer("lex4_w_q4", wq4)
+                        mod.register_buffer("lex4_w_q4_sc", wsc)
+                        mod.quant_method = lut4_head_method
+                        mod.weight = nn.Parameter(
+                            torch.empty((1, 1), dtype=torch.bfloat16, device=wq4.device),
+                            requires_grad=False,
+                        )
                         n_draft += 1
                         old_b += ob
                         new_b += nb
+                    else:
+                        ob, nb = _convert_module_to_i8(
+                            mod,
+                            i8_head_method,
+                            add_q4_decode=False,
+                            add_q2_screen=False,
+                        )
+                        if ob > 0:
+                            n_draft += 1
+                            old_b += ob
+                            new_b += nb
                 continue
             if not enable_draft or not isinstance(mod, LinearBase):
                 continue
@@ -1312,11 +1392,26 @@ def install_post_load_hooks() -> None:
                         pin[: m - 1] = torch.where(same_req, nxt_tok, -1)
                     pin[m - 1] = -1
                     _W8_STATE["lm50_pin_ids"] = pin
+                    am_set = False
+                    try:
+                        from . import early_exit as _ee
+                        from . import vllm_plugin as _vp
+
+                        if int(_ee._EE_STATE.get("active_logits_n", 0)) == m:
+                            wss = _vp._STATE.get("workspaces") or {}
+                            if wss:
+                                ws_am = next(iter(wss.values())).alive_mask_buf
+                                _W8_STATE["lm51_alive_mask"] = ws_am[li]
+                                am_set = True
+                    except Exception:
+                        pass
                     try:
                         return _orig_sample(self_mr, hidden_states, input_batch, grammar_output)
                     finally:
                         pin.fill_(-1)
                         _W8_STATE["lm50_pin_ids"] = None
+                        if am_set:
+                            _W8_STATE["lm51_alive_mask"] = None
             return _orig_sample(self_mr, hidden_states, input_batch, grammar_output)
 
         _mr.GPUModelRunner.sample = _v50_sample_with_pin_ids
